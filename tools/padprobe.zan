@@ -1,0 +1,144 @@
+using System;
+using System.Collections.Generic;
+using Gui;
+using Game.Foundation.Gui;
+using Kit;
+using Pad;
+
+// 实机探针 + 焦点格演示：开一个窗口，显示后端、每个槽位的按钮/轴状态，
+// 下方 2×3 按钮可用手柄/方向键导航。按钮变化同时打印到 stdout（便于记录实测）。
+//   ./tools/probe.sh                 运行（PAD_PROBE_SEC=秒数 自动退出）
+//   PAD_BACKEND=virtual|none …       强制后端
+public class ProbeLoop : IGuiHostLoop {
+    double mx; double my; bool clicked; double t;
+    int quitAt;
+    long startMs;
+    int lastCount = -1;
+    string log = "";
+    double sec = 1.0 / 60.0;
+    bool[] prevBtn;
+    string shot;
+    int shotStep;
+
+    public void Start(GuiHost host) {
+        bool ok = Pads.Init();
+        Console.WriteLine("padprobe backend=" + Pads.BackendName() + " init=" + (ok ? "ok" : "FAILED"));
+        string q = Environment.GetEnvironmentVariable("PAD_PROBE_SEC");
+        if (q != null && q != "") { this.quitAt = Convert.ToInt32(q); }
+        this.startMs = Stopwatch.GetMilliseconds();
+        this.prevBtn = new bool[Pads.Max * Btn.Count];
+        // PAD_PROBE_SHOT=<文件.bmp>：用虚拟 PS 手柄自动走两步焦点并截图（验证焦点格与提示图标）
+        this.shot = Environment.GetEnvironmentVariable("PAD_PROBE_SHOT");
+        if (this.shot != null && this.shot != "") {
+            VirtualBackend v = new VirtualBackend();
+            Pads.Init(v);
+            v.Connect(0, Layout.PlayStation, "DualSense (virtual)");
+            v.SetAxis(0, Axis.LX, 0.42); v.SetAxis(0, Axis.RT, 0.8);
+            Console.WriteLine("padprobe shot mode backend=" + Pads.BackendName());
+        }
+    }
+
+    public void Event(GuiHost host, int kind, int code) {
+        if (kind == 2 && code == 0) { this.clicked = true; }
+        if (kind == 4) {
+            Pads.NoteKeyboard();
+            KitFocus.Nav().FeedKey(code);
+            if (code == 27) { host.RequestStop(); }
+        }
+    }
+
+    public void FixedUpdate(GuiHost host, int dt) { }
+
+    public void Update(GuiHost host, int dt) {
+        this.sec = Math.Min(0.05, Math.Max(0.001, dt / 1000.0));
+        this.t = this.t + this.sec;
+        this.mx = G.MouseX(host.MouseX());
+        this.my = G.MouseY(host.MouseY());
+        Pads.Update(this.sec);
+        int n = Pads.Count();
+        if (n != this.lastCount) {
+            Console.WriteLine("[" + Convert.ToString(Stopwatch.GetMilliseconds() - this.startMs) + "ms] pads=" + Convert.ToString(n));
+            this.lastCount = n;
+        }
+        for (int s = 0; s < Pads.Max; s++) {
+            Gamepad g = Pads.Get(s);
+            if (g.JustConnected()) { Console.WriteLine("slot " + Convert.ToString(s) + " connected: " + g.name + " layout=" + Layout.Name(g.layout)); }
+            if (g.JustDisconnected()) { Console.WriteLine("slot " + Convert.ToString(s) + " disconnected"); }
+            for (int b = 0; b < Btn.Count; b++) {
+                if (g.Pressed(b)) {
+                    Console.WriteLine("slot " + Convert.ToString(s) + " press " + Btn.Name(b) + " (" + Glyph.Label(g.layout, b) + ")");
+                    this.log = Btn.Name(b) + " / " + Glyph.Label(g.layout, b);
+                    if (b == Btn.North) { bool r = Pads.Rumble(s, 0.6, 0.4, 0.3); Console.WriteLine("rumble -> " + (r ? "ok" : "unsupported")); }
+                }
+            }
+        }
+        if (this.shot != null && this.shot != "") {
+            VirtualBackend v = (VirtualBackend)Pads.Backend();
+            int st = this.shotStep;
+            if (st == 0 && this.t > 0.3) { v.Press(0, Btn.Right); this.shotStep = 1; }
+            else if (st == 1 && this.t > 0.4) { v.Release(0, Btn.Right); this.shotStep = 2; }
+            else if (st == 2 && this.t > 0.5) { v.Press(0, Btn.Right); this.shotStep = 3; }
+            else if (st == 3 && this.t > 0.6) { v.Release(0, Btn.Right); this.shotStep = 4; }
+            else if (st == 4 && this.t > 0.7) { v.Press(0, Btn.Down); this.shotStep = 5; }
+            else if (st == 5 && this.t > 0.8) { v.Release(0, Btn.Down); v.Press(0, Btn.South); this.shotStep = 6; }
+        }
+        if (this.quitAt > 0 && Stopwatch.GetMilliseconds() - this.startMs > this.quitAt * 1000) {
+            Console.WriteLine("padprobe done backend=" + Pads.BackendName() + " pads=" + Convert.ToString(Pads.Count()));
+            host.RequestStop();
+        }
+    }
+
+    public void Render(GuiHost host, Canvas c, double alpha) {
+        G.Begin(c, host.StageWidth(), host.StageHeight());
+        G.Rect(-G.ox, -G.oy, G.stageW, G.stageH, unchecked((int)0xFF1B1416));
+        Ui.Begin(this.mx, this.my, this.clicked, false, this.t);
+        KitFocus.Begin(this.mx, this.my);
+        G.TextL(40, 40, "Pad probe  backend=" + Pads.BackendName() + "  pads=" + Convert.ToString(Pads.Count()) + "  layout=" + Layout.Name(Pads.ActiveLayout()), unchecked((int)0xFFFFE7A8), 22, true);
+        G.TextL(40, 72, "last: " + this.log + "   (North = 震动测试, Esc 退出)", unchecked((int)0xFFF0E4CC), 17, false);
+        for (int s = 0; s < Pads.Max; s++) {
+            Gamepad g = Pads.Get(s);
+            double y = 110 + s * 70;
+            string head = "#" + Convert.ToString(s) + (g.connected ? " " + g.name : " —");
+            G.TextL(40, y, head, g.connected ? unchecked((int)0xFFFFFFFF) : unchecked((int)0xFF807070), 17, true);
+            if (!g.connected) { continue; }
+            for (int b = 0; b < Btn.Count; b++) {
+                double x = 60 + b * 44;
+                int col = g.Down(b) ? Glyph.Color(g.layout, b) : unchecked((int)0xFF3A2E30);
+                G.RRect(x - 18, y + 14, 36, 26, 8, col);
+                G.TextC(x, y + 27, Glyph.Label(g.layout, b), unchecked((int)0xFFFFFFFF), 12, true);
+            }
+            string axes = "L(" + F(g.LX()) + "," + F(g.LY()) + ") R(" + F(g.RX()) + "," + F(g.RY()) + ") LT " + F(g.LT()) + " RT " + F(g.RT());
+            G.TextL(820, y + 27, axes, unchecked((int)0xFFF0E4CC), 15, false);
+        }
+        string[] names = new string[] { "开始", "继续", "设置", "成就", "制作组", "退出" };
+        for (int i = 0; i < 6; i++) {
+            double bx = 300 + (i % 3) * 240;
+            double by = 430 + (i / 3) * 100;
+            if (KitFocus.Button("m" + Convert.ToString(i), bx, by, 200, 64, names[i], unchecked((int)0xFFB0412E), true, 22)) {
+                this.log = "activated " + names[i];
+                Console.WriteLine("focus activated " + names[i]);
+            }
+        }
+        if (KitFocus.Back()) { this.log = "back"; Console.WriteLine("focus back"); }
+        KitFocus.HintBar(40, 680, Pads.ConfirmButton(), "确认", Pads.BackButton(), "返回");
+        KitFocus.End();
+        this.clicked = false;
+        if (this.shotStep == 6 && this.t > 1.2) {
+            c.Dump(this.shot);
+            Console.WriteLine("shot " + this.shot + " focus=" + Convert.ToString(KitFocus.Nav().focus) + " log=" + this.log);
+            this.shotStep = 7;
+            host.RequestStop();
+        }
+    }
+
+    static string F(double v) { return Convert.ToString(Math.Round(v * 100) / 100); }
+
+    public void Stop(GuiHost host) { Pads.Shutdown(); }
+}
+
+public class App {
+    public static void Main() {
+        GuiHost host = new GuiHost("Pad probe", 1280, 720, 16);
+        host.Run(new ProbeLoop());
+    }
+}
