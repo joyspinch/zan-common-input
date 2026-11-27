@@ -1,0 +1,94 @@
+using System;
+using Kit;
+
+namespace Pad;
+
+// common/kit 的可插适配（只读调用 Kit.Ui / Kit.G / Kit.Sfx，不改 Kit）。
+// 只有用 common/kit 的游戏才把这个目录传给 zanc：  zanc … ../common/kit ../common/input/src ../common/input/kit
+//
+// Render 里：
+//   Ui.Begin(mx, my, clicked, rclicked, t);
+//   KitFocus.Begin(mx, my);
+//   if (KitFocus.Button("play", x, y, w, h, "开始", col, true, 22)) {...}   // 代替 Ui.Button，鼠标与手柄都能按
+//   int id = KitFocus.Region("card3", x, y, w, h);                          // 非按钮可聚焦物（牌、格子）
+//   if (KitFocus.nav.Activated(id)) {...}
+//   if (KitFocus.Back()) {...}
+//   KitFocus.HintBar(x, y, …);  KitFocus.End();
+public class KitFocus {
+    static FocusNav navInst;
+    public static int ringColor = unchecked((int)0xFFFFD36A);
+
+    public static FocusNav Nav() {
+        if (KitFocus.navInst == null) { KitFocus.navInst = new FocusNav(); }
+        return KitFocus.navInst;
+    }
+
+    public static void Begin(double mx, double my) {
+        FocusNav n = KitFocus.Nav();
+        n.Mouse(mx, my);
+        n.Begin();
+        if (n.Moved() >= 0) { Sfx.Button(); }
+    }
+    public static void End() { KitFocus.Nav().End(); }
+    public static bool Back() { return KitFocus.Nav().Back(); }
+    // 换界面时调用。
+    public static void Reset() { KitFocus.Nav().Reset(); }
+
+    // 与 Ui.Button 同参，多一个稳定键。手柄焦点时显示悬停态 + 金色焦点框，确认键触发。
+    public static bool Button(string key, double x, double y, double w, double h, string label, int col, bool enabled, double fontSize) {
+        FocusNav n = KitFocus.Nav();
+        int id = n.Item(key, x, y, w, h);
+        bool focusShown = n.ShowFocus(id);
+        bool mouseHover = enabled && Ui.Hit(x, y, w, h);
+        Ui.ButtonArt(x, y, w, h, label, col, enabled, mouseHover || (enabled && focusShown), fontSize);
+        if (focusShown) { KitFocus.Ring(x, y, w, h, Math.Min(12, h * 0.3)); }
+        if (!enabled) { return false; }
+        if (mouseHover && Ui.clicked) { Ui.clicked = false; Sfx.Button(); return true; }
+        if (n.Activated(id)) { Sfx.Button(); return true; }
+        return false;
+    }
+
+    // 登记一个可聚焦区域并在焦点时画框；返回 id（用 KitFocus.Nav().Activated(id) 判定确认）。
+    public static int Region(string key, double x, double y, double w, double h) {
+        FocusNav n = KitFocus.Nav();
+        int id = n.Item(key, x, y, w, h);
+        if (n.ShowFocus(id)) { KitFocus.Ring(x, y, w, h, 8); }
+        return id;
+    }
+
+    // 呼吸的焦点框。
+    public static void Ring(double x, double y, double w, double h, double r) {
+        double a = 0.65 + 0.35 * Math.Sin(Ui.time * 6.0);
+        G.RStroke(x - 4, y - 4, w + 8, h + 8, r + 4, G.A(KitFocus.ringColor, a), 3);
+    }
+
+    // 一个按钮提示图标（圆底 + 字），返回占用宽度。layout 传 Pads.ActiveLayout()。
+    public static double Icon(double cx, double cy, double r, int layout, int btn) {
+        string t = Glyph.Label(layout, btn);
+        bool wide = t.Length > 2 && btn != Btn.South && btn != Btn.East && btn != Btn.West && btn != Btn.North;
+        double fs = r * (wide ? 0.8 : 1.1);
+        double w = wide ? Math.Max(r * 2, G.Measure(t, fs) + r) : r * 2;
+        G.RRect(cx - w / 2, cy - r, w, r * 2, r, Glyph.Color(layout, btn));
+        G.RStroke(cx - w / 2, cy - r, w, r * 2, r, 0x60FFFFFF, 1);
+        G.TextC(cx, cy, t, Glyph.TextColor(layout, btn), fs, true);
+        return w;
+    }
+
+    // 底部提示条："Ⓐ 确认  Ⓑ 返回"。只在玩家正在用手柄时画（Pads.UsingPad()）；返回总宽度。
+    public static double HintBar(double x, double cy, int b1, string t1, int b2, string t2) {
+        if (!Pads.UsingPad()) { return 0; }
+        int lay = Pads.ActiveLayout();
+        double cur = x;
+        if (b1 >= 0) {
+            double w = KitFocus.Icon(cur + 13, cy, 13, lay, b1);
+            G.TextL(cur + w + 6, cy, t1, 0xFFF0E4CC, 17, true);
+            cur = cur + w + 12 + G.Measure(t1, 17) + 18;
+        }
+        if (b2 >= 0) {
+            double w = KitFocus.Icon(cur + 13, cy, 13, lay, b2);
+            G.TextL(cur + w + 6, cy, t2, 0xFFF0E4CC, 17, true);
+            cur = cur + w + 12 + G.Measure(t2, 17) + 18;
+        }
+        return cur - x;
+    }
+}

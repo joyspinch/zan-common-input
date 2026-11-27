@@ -1,0 +1,18 @@
+using System;
+using Kit;
+using Pad;
+
+// 只验证 kit 适配层能和 common/kit 一起编译（不开窗口，不画）。
+public class KitCheck {
+    public static void Main() {
+        string arg = Environment.GetEnvironmentVariable("PAD_KITCHECK_DRAW");
+        if (arg == "1") {
+            KitFocus.Begin(0, 0);
+            KitFocus.Button("a", 0, 0, 10, 10, "x", 0, true, 12);
+            KitFocus.Region("b", 0, 0, 10, 10);
+            KitFocus.HintBar(0, 0, Btn.South, "ok", Btn.East, "back");
+            KitFocus.End();
+        }
+        Console.WriteLine("kit_compile OK nav=" + Convert.ToString(KitFocus.Nav().Count()));
+    }
+}

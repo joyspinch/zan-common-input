@@ -8,3 +8,11 @@ mkdir -p build
   | grep -v -E "debug info with an invalid version|duplicate libraries|nounwind|^Optimization report|^  (Escape|ARC|DCE|Devirt):|^Compiled" || true
 test -x build/pad_test
 ./build/pad_test
+
+# Kit 适配层：只做编译 + 启动检查
+if [ -d ../kit ]; then
+  "$ZAN_HOME/build/zanc" tests/kitcheck/kit_compile.zan src kit ../kit --auto-stdlib --package-project "$ZAN_HOME" -o build/kit_compile 2>&1 \
+    | grep -v -E "debug info with an invalid version|duplicate libraries|nounwind|^Optimization report|^  (Escape|ARC|DCE|Devirt):|^Compiled" || true
+  test -x build/kit_compile
+  ./build/kit_compile
+fi
