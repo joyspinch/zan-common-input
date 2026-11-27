@@ -1,9 +1,371 @@
 using System;
+using System.Collections.Generic;
+
 namespace Pad;
+
+public delegate int PadOpenFn(string path, int flags);
+public delegate int PadCloseFn(int fd);
+public delegate long PadReadFn(int fd, nint buf, long n);
+public delegate long PadWriteFn(int fd, nint buf, long n);
+public delegate int PadIoctlFn(int fd, long req, nint arg);
+public delegate nint PadVoidPtrFn();
+
+// Linux / Steam Deck：evdev（/dev/input/event*）。非阻塞读事件，2 秒重扫一次做热插拔。
+// - 只收"像手柄"的设备：有 EV_KEY 的 BTN_SOUTH(BTN_GAMEPAD) 且有 EV_ABS 的 ABS_X。
+// - Steam Input 接管时（Deck 游戏模式、桌面 Steam 开着 Steam Input）只会看到
+//   "Steam Virtual Gamepad"（Valve 28DE:11FF）；同时出现的原始物理手柄按 Steam 设置的
+//   SDL_GAMECONTROLLER_IGNORE_DEVICES 列表忽略，避免一个玩家变成两个手柄。
+// - 北/西键：xpad 系（Xbox、Steam 虚拟手柄）的 BTN_X(0x133) 物理上在西边；
+//   hid-playstation / hid-nintendo 按位置上报（0x133 在北）。按厂商区分。
+// - 震动：EV_FF + FF_RUMBLE（需要设备节点可写；Deck 与 Steam 的 udev 规则默认可写）。
+// 【未实测】本机是 macOS，此后端只做了编译检查与纯函数单测（ioctl 编码、轴归一化）。
 public class EvdevBackend : IPadBackend {
-    public string Name() { return "stub"; }
-    public bool Init() { return false; }
-    public void Poll(PadState[] slots) { }
-    public bool Rumble(int slot, double low, double high) { return false; }
-    public void Shutdown() { }
+    const int O_RDONLY = 0;
+    const int O_RDWR = 2;
+    const int O_NONBLOCK = 0x800;
+    const int O_CLOEXEC = 0x80000;
+    const int EV_KEY = 1;
+    const int EV_ABS = 3;
+    const int EV_FF = 0x15;
+    const int MaxNodes = 64;
+
+    nint libc;
+    PadOpenFn fOpen;
+    PadCloseFn fClose;
+    PadReadFn fRead;
+    PadWriteFn fWrite;
+    PadIoctlFn fIoctl;
+    PadVoidPtrFn fErrno;   // __errno_location
+    nint evbuf;        // 64 个 input_event（每个 24 字节）
+    nint scratch;      // ioctl 缓冲
+    EvdevDevice[] slotDev;
+    List<string> ignoreIds;
+    double clock;
+    double nextScan;
+    long lastMs;
+    public string lastError = "";
+
+    public string Name() { return "evdev"; }
+
+    public bool Init() {
+        this.libc = Interop.Load("libc.so.6");
+        if (this.libc == 0) { this.libc = Interop.Load("libc.so"); }
+        if (this.libc == 0) { this.lastError = "libc: " + Interop.LastError(); return false; }
+        nint o = Interop.Symbol(this.libc, "open");
+        nint c = Interop.Symbol(this.libc, "close");
+        nint r = Interop.Symbol(this.libc, "read");
+        nint w = Interop.Symbol(this.libc, "write");
+        nint io = Interop.Symbol(this.libc, "ioctl");
+        if (o == 0 || c == 0 || r == 0 || w == 0 || io == 0) { this.lastError = "libc symbols"; return false; }
+        this.fOpen = (PadOpenFn)o;
+        this.fClose = (PadCloseFn)c;
+        this.fRead = (PadReadFn)r;
+        this.fWrite = (PadWriteFn)w;
+        this.fIoctl = (PadIoctlFn)io;
+        nint en = Interop.Symbol(this.libc, "__errno_location");
+        if (en != 0) { this.fErrno = (PadVoidPtrFn)en; }
+        this.evbuf = NativeMemory.Alloc(24 * 64);
+        this.scratch = NativeMemory.Alloc(128);
+        this.slotDev = new EvdevDevice[Pads.Max];
+        this.ignoreIds = EvdevBackend.ParseIgnore(Environment.GetEnvironmentVariable("SDL_GAMECONTROLLER_IGNORE_DEVICES"));
+        this.lastMs = Stopwatch.GetMilliseconds();
+        this.Scan();
+        return true;
+    }
+
+    public void Poll(PadState[] slots) {
+        long now = Stopwatch.GetMilliseconds();
+        this.clock = this.clock + (now - this.lastMs) / 1000.0;
+        this.lastMs = now;
+        if (this.clock >= this.nextScan) { this.Scan(); }
+        for (int i = 0; i < Pads.Max && i < slots.Length; i++) {
+            EvdevDevice d = this.slotDev[i];
+            PadState s = slots[i];
+            if (d == null) { s.connected = false; continue; }
+            if (!this.Drain(d)) {
+                // 读出错（ENODEV = 拔掉）：关闭并空出槽位
+                this.fClose(d.fd);
+                this.slotDev[i] = null;
+                s.connected = false;
+                continue;
+            }
+            s.connected = true;
+            s.name = d.name;
+            s.layout = d.layout;
+            s.vendor = d.vendor;
+            s.product = d.product;
+            for (int b = 0; b < Btn.Count; b++) { s.buttons[b] = d.btn[b]; }
+            for (int a = 0; a < Axis.Count; a++) { s.axes[a] = d.ax[a]; }
+            // 十字键常以 HAT 轴上报
+            if (d.hatX < 0) { s.buttons[Btn.Left] = true; }
+            if (d.hatX > 0) { s.buttons[Btn.Right] = true; }
+            if (d.hatY < 0) { s.buttons[Btn.Up] = true; }
+            if (d.hatY > 0) { s.buttons[Btn.Down] = true; }
+        }
+    }
+
+    public bool Rumble(int slot, double low, double high) {
+        if (slot < 0 || slot >= Pads.Max) { return false; }
+        EvdevDevice d = this.slotDev[slot];
+        if (d == null || !d.canRumble) { return false; }
+        int strongMag = (int)(EvdevBackend.Clamp(low) * 65535.0);
+        int weakMag = (int)(EvdevBackend.Clamp(high) * 65535.0);
+        if (strongMag == 0 && weakMag == 0) {
+            if (d.ffId >= 0) { this.WriteEvent(d.fd, EV_FF, d.ffId, 0); }
+            return true;
+        }
+        // struct ff_effect（64 位 48 字节）：type u16, id s16, direction u16, trigger{u16,u16}, replay{u16 length,u16 delay},
+        // 8 字节对齐的 union 从偏移 16 开始；ff_rumble_effect = {u16 strong, u16 weak}
+        nint e = this.scratch;
+        NativeMemory.Fill(e, 0, 48);
+        Marshal.WriteInt16(e, 0, (short)0x50);                 // FF_RUMBLE
+        Marshal.WriteInt16(e, 2, (short)d.ffId);               // -1 = 新建
+        Marshal.WriteInt16(e, 10, (short)(int)0xFFFF);         // replay.length：尽量长，由 Pads 计时停
+        Marshal.WriteInt16(e, 16, (short)strongMag);
+        Marshal.WriteInt16(e, 18, (short)weakMag);
+        if (this.fIoctl(d.fd, EvdevBackend.IOW(0x80, 48), e) < 0) { d.canRumble = false; return false; }
+        d.ffId = (int)Marshal.ReadInt16(e, 2);
+        return this.WriteEvent(d.fd, EV_FF, d.ffId, 1);
+    }
+
+    public void Shutdown() {
+        for (int i = 0; i < Pads.Max; i++) {
+            if (this.slotDev != null && this.slotDev[i] != null) { this.fClose(this.slotDev[i].fd); this.slotDev[i] = null; }
+        }
+        if (this.evbuf != 0) { NativeMemory.Free(this.evbuf); this.evbuf = 0; }
+        if (this.scratch != 0) { NativeMemory.Free(this.scratch); this.scratch = 0; }
+    }
+
+    // ---- 扫描 ----
+    void Scan() {
+        this.nextScan = this.clock + 2.0;
+        List<EvdevDevice> found = new List<EvdevDevice>();
+        bool steamVirtual = false;
+        for (int n = 0; n < MaxNodes; n++) {
+            string path = "/dev/input/event" + Convert.ToString(n);
+            if (this.IsOpen(path)) { continue; }
+            int fd = this.fOpen(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            bool rw = fd >= 0;
+            if (fd < 0) { fd = this.fOpen(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
+            if (fd < 0) { continue; }
+            EvdevDevice d = this.Probe(fd, path);
+            if (d == null) { this.fClose(fd); continue; }
+            d.canRumble = rw && d.canRumble;
+            found.Add(d);
+            if (d.vendor == 0x28DE && d.product == 0x11FF) { steamVirtual = true; }
+        }
+        for (int i = 0; i < Pads.Max; i++) {
+            if (this.slotDev[i] != null && this.slotDev[i].vendor == 0x28DE && this.slotDev[i].product == 0x11FF) { steamVirtual = true; }
+        }
+        for (int k = 0; k < found.Count; k++) {
+            EvdevDevice d = found[k];
+            bool skip = this.Ignored(d.vendor, d.product);
+            // Steam 虚拟手柄在场时，原始 Valve 硬件（Deck/Steam Controller）由 Steam 接管，不再单独算一个
+            if (steamVirtual && d.vendor == 0x28DE && d.product != 0x11FF) { skip = true; }
+            int slot = skip ? -1 : this.FreeSlot();
+            if (slot < 0) { this.fClose(d.fd); continue; }
+            this.slotDev[slot] = d;
+        }
+    }
+
+    bool IsOpen(string path) {
+        for (int i = 0; i < Pads.Max; i++) { if (this.slotDev[i] != null && this.slotDev[i].path == path) { return true; } }
+        return false;
+    }
+    int FreeSlot() {
+        for (int i = 0; i < Pads.Max; i++) { if (this.slotDev[i] == null) { return i; } }
+        return -1;
+    }
+
+    EvdevDevice Probe(int fd, string path) {
+        nint b = this.scratch;
+        // EVIOCGBIT(EV_KEY)：按键位图（KEY_MAX 0x2FF → 96 字节）
+        NativeMemory.Fill(b, 0, 128);
+        if (this.fIoctl(fd, EvdevBackend.IOR(0x20 + EV_KEY, 96), b) < 0) { return null; }
+        bool hasSouth = EvdevBackend.TestBit(b, 0x130);
+        bool hasDpadBtn = EvdevBackend.TestBit(b, 0x220);
+        if (!hasSouth) { return null; }
+        NativeMemory.Fill(b, 0, 128);
+        if (this.fIoctl(fd, EvdevBackend.IOR(0x20 + EV_ABS, 8), b) < 0) { return null; }
+        if (!EvdevBackend.TestBit(b, 0x00)) { return null; }     // ABS_X
+        EvdevDevice d = new EvdevDevice();
+        d.fd = fd;
+        d.path = path;
+        d.hasDpadBtn = hasDpadBtn;
+        for (int a = 0; a < 0x40; a++) { d.absPresent[a] = EvdevBackend.TestBit(b, a); }
+        NativeMemory.Fill(b, 0, 128);
+        if (this.fIoctl(fd, EvdevBackend.IOR(0x20 + EV_FF, 16), b) >= 0) { d.canRumble = EvdevBackend.TestBit(b, 0x50); }
+        // EVIOCGID：bustype, vendor, product, version（u16 ×4）
+        NativeMemory.Fill(b, 0, 128);
+        if (this.fIoctl(fd, EvdevBackend.IOR(0x02, 8), b) >= 0) {
+            d.vendor = (int)Marshal.ReadInt16(b, 2) & 0xFFFF;
+            d.product = (int)Marshal.ReadInt16(b, 4) & 0xFFFF;
+        }
+        // EVIOCGNAME(64)
+        NativeMemory.Fill(b, 0, 128);
+        if (this.fIoctl(fd, EvdevBackend.IOR(0x06, 64), b) >= 0) { d.name = Marshal.PtrToStringUtf8(b); }
+        if (d.name == null) { d.name = ""; }
+        d.layout = Layout.FromVendor(d.vendor, d.product);
+        if (d.layout == Layout.Generic) { d.layout = Layout.FromName(d.name); }
+        d.positionalNW = d.layout == Layout.PlayStation || d.layout == Layout.Switch;
+        // EVIOCGABS：value, min, max, fuzz, flat, resolution（s32 ×6）
+        int[] want = new int[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0A, 0x10, 0x11 };
+        for (int k = 0; k < want.Length; k++) {
+            int a = want[k];
+            if (!d.absPresent[a]) { continue; }
+            NativeMemory.Fill(b, 0, 128);
+            if (this.fIoctl(fd, EvdevBackend.IOR(0x40 + a, 24), b) >= 0) {
+                d.absMin[a] = Marshal.ReadInt32(b, 4);
+                d.absMax[a] = Marshal.ReadInt32(b, 8);
+                d.SetAbs(a, Marshal.ReadInt32(b, 0));
+            }
+        }
+        return d;
+    }
+
+    // 非阻塞读完所有待处理事件；读错误（非 EAGAIN）返回 false。
+    bool Drain(EvdevDevice d) {
+        for (int guard = 0; guard < 16; guard++) {
+            long n = this.fRead(d.fd, this.evbuf, 24 * 64);
+            if (n < 0) {
+                // EAGAIN(11) 是常态；ENODEV(19) 等 = 拔掉。拿不到 errno 时用 ioctl 探活。
+                if (this.fErrno != null) {
+                    int err = Marshal.ReadInt32(this.fErrno());
+                    return err == 11 || err == 4;   // EAGAIN / EINTR
+                }
+                return this.fIoctl(d.fd, EvdevBackend.IOR(0x02, 8), this.scratch) >= 0;
+            }
+            if (n == 0) { return false; }
+            int cnt = (int)(n / 24);
+            for (int i = 0; i < cnt; i++) {
+                int o = i * 24;
+                int type = (int)Marshal.ReadInt16(this.evbuf, o + 16) & 0xFFFF;
+                int code = (int)Marshal.ReadInt16(this.evbuf, o + 18) & 0xFFFF;
+                int val = Marshal.ReadInt32(this.evbuf, o + 20);
+                if (type == EV_KEY) { d.SetKey(code, val != 0); }
+                else if (type == EV_ABS) { d.SetAbs(code, val); }
+            }
+            if (cnt < 64) { return true; }
+        }
+        return true;
+    }
+
+    bool WriteEvent(int fd, int type, int code, int value) {
+        nint e = this.evbuf;
+        NativeMemory.Fill(e, 0, 24);
+        Marshal.WriteInt16(e, 16, (short)type);
+        Marshal.WriteInt16(e, 18, (short)code);
+        Marshal.WriteInt32(e, 20, value);
+        return this.fWrite(fd, e, 24) == 24;
+    }
+
+    // ---- 纯函数（可单测）----
+    // _IOC(dir, 'E', nr, size)：dir 2=读 1=写
+    public static long IOC(int dir, int nr, int size) {
+        return ((long)dir << 30) | ((long)size << 16) | ((long)0x45 << 8) | (long)nr;
+    }
+    public static long IOR(int nr, int size) { return EvdevBackend.IOC(2, nr, size); }
+    public static long IOW(int nr, int size) { return EvdevBackend.IOC(1, nr, size); }
+
+    static bool TestBit(nint bits, int bit) {
+        int by = (int)Marshal.ReadByte(bits, bit / 8) & 0xFF;
+        return (by & (1 << (bit % 8))) != 0;
+    }
+
+    // 把原始轴值按 [min,max] 归一化：centered=true → -1..1，false → 0..1。
+    public static double NormAbs(int v, int min, int max, bool centered) {
+        if (max <= min) { return 0.0; }
+        double t = (double)(v - min) / (double)(max - min);
+        if (t < 0) { t = 0; }
+        if (t > 1) { t = 1; }
+        return centered ? t * 2.0 - 1.0 : t;
+    }
+
+    // "0x045e/0x028e,0x054c/0x09cc" → ["045e/028e", "054c/09cc"]
+    public static List<string> ParseIgnore(string env) {
+        List<string> res = new List<string>();
+        if (env == null || env == "") { return res; }
+        List<string> parts = env.Split(',');
+        for (int i = 0; i < parts.Count; i++) {
+            string p = parts[i].Trim().ToLower().Replace("0x", "");
+            if (p.Length > 0) { res.Add(p); }
+        }
+        return res;
+    }
+    public static string IdKey(int vendor, int product) {
+        return EvdevBackend.Hex4(vendor) + "/" + EvdevBackend.Hex4(product);
+    }
+    static string Hex4(int v) {
+        string h = "0123456789abcdef";
+        string s = "";
+        for (int i = 3; i >= 0; i--) { s = s + h.Substring((v >> (i * 4)) & 15, 1); }
+        return s;
+    }
+    bool Ignored(int vendor, int product) {
+        string k = EvdevBackend.IdKey(vendor, product);
+        for (int i = 0; i < this.ignoreIds.Count; i++) { if (this.ignoreIds[i] == k) { return true; } }
+        return false;
+    }
+    static double Clamp(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+}
+
+// 一个打开的 evdev 节点的状态。
+public class EvdevDevice {
+    public int fd = -1;
+    public string path = "";
+    public string name = "";
+    public int vendor;
+    public int product;
+    public int layout;
+    public bool positionalNW;     // true：0x133 在北（PS/Switch 驱动）；false：0x133 在西（xpad 系）
+    public bool hasDpadBtn;
+    public bool canRumble;
+    public int ffId = -1;
+    public bool[] absPresent = new bool[0x40];
+    public int[] absMin = new int[0x40];
+    public int[] absMax = new int[0x40];
+    public bool[] btn = new bool[Btn.Count];
+    public double[] ax = new double[Axis.Count];
+    public int hatX;
+    public int hatY;
+
+    public void SetKey(int code, bool down) {
+        int b = this.MapKey(code);
+        if (b >= 0) { this.btn[b] = down; }
+    }
+
+    public int MapKey(int code) {
+        if (code == 0x130) { return Btn.South; }
+        if (code == 0x131) { return Btn.East; }
+        if (code == 0x133) { return this.positionalNW ? Btn.North : Btn.West; }
+        if (code == 0x134) { return this.positionalNW ? Btn.West : Btn.North; }
+        if (code == 0x136) { return Btn.LB; }
+        if (code == 0x137) { return Btn.RB; }
+        if (code == 0x138) { return Btn.LT; }
+        if (code == 0x139) { return Btn.RT; }
+        if (code == 0x13A) { return Btn.Back; }
+        if (code == 0x13B) { return Btn.Start; }
+        if (code == 0x13C) { return Btn.Guide; }
+        if (code == 0x13D) { return Btn.LS; }
+        if (code == 0x13E) { return Btn.RS; }
+        if (code == 0x220) { return Btn.Up; }
+        if (code == 0x221) { return Btn.Down; }
+        if (code == 0x222) { return Btn.Left; }
+        if (code == 0x223) { return Btn.Right; }
+        return -1;
+    }
+
+    public void SetAbs(int code, int v) {
+        if (code < 0 || code >= 0x40) { return; }
+        int mn = this.absMin[code];
+        int mx = this.absMax[code];
+        if (code == 0x00) { this.ax[Axis.LX] = EvdevBackend.NormAbs(v, mn, mx, true); }
+        else if (code == 0x01) { this.ax[Axis.LY] = EvdevBackend.NormAbs(v, mn, mx, true); }
+        else if (code == 0x03) { this.ax[Axis.RX] = EvdevBackend.NormAbs(v, mn, mx, true); }
+        else if (code == 0x04) { this.ax[Axis.RY] = EvdevBackend.NormAbs(v, mn, mx, true); }
+        else if (code == 0x02 || code == 0x0A) { this.ax[Axis.LT] = EvdevBackend.NormAbs(v, mn, mx, false); }   // ABS_Z / ABS_BRAKE
+        else if (code == 0x05 || code == 0x09) { this.ax[Axis.RT] = EvdevBackend.NormAbs(v, mn, mx, false); }   // ABS_RZ / ABS_GAS
+        else if (code == 0x10) { this.hatX = v < 0 ? -1 : (v > 0 ? 1 : 0); }
+        else if (code == 0x11) { this.hatY = v < 0 ? -1 : (v > 0 ? 1 : 0); }
+    }
 }

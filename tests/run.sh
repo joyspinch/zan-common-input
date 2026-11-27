@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ZAN_HOME="${ZAN_HOME:-$HOME/Desktop/zan-lang}"
 mkdir -p build
+rm -f build/pad_test build/kit_compile
 "$ZAN_HOME/build/zanc" tests/pad_test.zan src --auto-stdlib --package-project "$ZAN_HOME" -o build/pad_test 2>&1 \
   | grep -v -E "debug info with an invalid version|duplicate libraries|nounwind|^Optimization report|^  (Escape|ARC|DCE|Devirt):|^Compiled" || true
 test -x build/pad_test

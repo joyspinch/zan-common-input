@@ -1,9 +1,119 @@
 using System;
+using System.Collections.Generic;
+
 namespace Pad;
+
+public delegate int PadXInputStateFn(int userIndex, nint state);
+
+// Windows：XInput（xinput1_4.dll → xinput1_3.dll → xinput9_1_0.dll），最多 4 个手柄。
+// 只看得到 XInput 设备：Xbox 手柄、大多数第三方手柄、以及 Steam Input 虚拟出来的手柄
+// （PS / Switch 手柄在 Steam 下默认就被 Steam Input 翻译成 XInput）。不经 Steam 直接插 PS 手柄看不到。
+// 布局恒为 Xbox；需要真实图标请用 Pads.layoutOverride（由 Steam Input 的 GetInputTypeForHandle 告知）。
+// 【未实测】本机是 macOS，此后端只做了编译检查。
 public class XInputBackend : IPadBackend {
-    public string Name() { return "stub"; }
-    public bool Init() { return false; }
-    public void Poll(PadState[] slots) { }
-    public bool Rumble(int slot, double low, double high) { return false; }
-    public void Shutdown() { }
+    nint lib;
+    PadXInputStateFn getState;
+    PadXInputStateFn setState;
+    nint buf;            // XINPUT_STATE 16 字节
+    nint vib;            // XINPUT_VIBRATION 4 字节
+    bool[] connected;
+    double[] retryAt;    // 未连接槽位的下次探测时间（XInputGetState 对空槽很慢，要节流）
+    double clock;
+    long lastMs;
+    public string libName = "";
+
+    public string Name() { return "xinput"; }
+
+    public bool Init() {
+        string[] names = new string[] { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+        for (int i = 0; i < names.Length && this.lib == 0; i++) {
+            this.lib = Interop.Load(names[i]);
+            if (this.lib != 0) { this.libName = names[i]; }
+        }
+        if (this.lib == 0) { return false; }
+        nint g = Interop.Symbol(this.lib, "XInputGetState");
+        nint s = Interop.Symbol(this.lib, "XInputSetState");
+        if (g == 0) { return false; }
+        this.getState = (PadXInputStateFn)g;
+        if (s != 0) { this.setState = (PadXInputStateFn)s; }
+        this.buf = NativeMemory.Alloc(16);
+        this.vib = NativeMemory.Alloc(4);
+        this.connected = new bool[4];
+        this.retryAt = new double[4];
+        this.lastMs = Stopwatch.GetMilliseconds();
+        return true;
+    }
+
+    public void Poll(PadState[] slots) {
+        long now = Stopwatch.GetMilliseconds();
+        this.clock = this.clock + (now - this.lastMs) / 1000.0;
+        this.lastMs = now;
+        int n = slots.Length < 4 ? slots.Length : 4;
+        for (int i = 0; i < n; i++) {
+            PadState s = slots[i];
+            if (!this.connected[i] && this.clock < this.retryAt[i]) { s.connected = false; continue; }
+            NativeMemory.Fill(this.buf, 0, 16);
+            int r = this.getState(i, this.buf);
+            if (r != 0) {
+                // ERROR_DEVICE_NOT_CONNECTED (1167)：1 秒后再探测
+                this.connected[i] = false;
+                this.retryAt[i] = this.clock + 1.0;
+                s.connected = false;
+                continue;
+            }
+            this.connected[i] = true;
+            s.connected = true;
+            s.name = "XInput Controller " + Convert.ToString(i + 1);
+            s.layout = Layout.Xbox;
+            s.vendor = 0x045E;
+            int w = (int)Marshal.ReadInt16(this.buf, 4) & 0xFFFF;
+            int lt = (int)Marshal.ReadByte(this.buf, 6) & 0xFF;
+            int rt = (int)Marshal.ReadByte(this.buf, 7) & 0xFF;
+            int lx = Marshal.ReadInt16(this.buf, 8);
+            int ly = Marshal.ReadInt16(this.buf, 10);
+            int rx = Marshal.ReadInt16(this.buf, 12);
+            int ry = Marshal.ReadInt16(this.buf, 14);
+            s.buttons[Btn.Up] = (w & 0x0001) != 0;
+            s.buttons[Btn.Down] = (w & 0x0002) != 0;
+            s.buttons[Btn.Left] = (w & 0x0004) != 0;
+            s.buttons[Btn.Right] = (w & 0x0008) != 0;
+            s.buttons[Btn.Start] = (w & 0x0010) != 0;
+            s.buttons[Btn.Back] = (w & 0x0020) != 0;
+            s.buttons[Btn.LS] = (w & 0x0040) != 0;
+            s.buttons[Btn.RS] = (w & 0x0080) != 0;
+            s.buttons[Btn.LB] = (w & 0x0100) != 0;
+            s.buttons[Btn.RB] = (w & 0x0200) != 0;
+            s.buttons[Btn.South] = (w & 0x1000) != 0;
+            s.buttons[Btn.East] = (w & 0x2000) != 0;
+            s.buttons[Btn.West] = (w & 0x4000) != 0;
+            s.buttons[Btn.North] = (w & 0x8000) != 0;
+            s.buttons[Btn.LT] = false;
+            s.buttons[Btn.RT] = false;
+            s.buttons[Btn.Guide] = false;   // 公开 API 拿不到 Guide 键
+            s.axes[Axis.LT] = lt / 255.0;
+            s.axes[Axis.RT] = rt / 255.0;
+            s.axes[Axis.LX] = XInputBackend.Norm(lx);
+            s.axes[Axis.LY] = -XInputBackend.Norm(ly);   // XInput 向上为正
+            s.axes[Axis.RX] = XInputBackend.Norm(rx);
+            s.axes[Axis.RY] = -XInputBackend.Norm(ry);
+        }
+    }
+
+    public bool Rumble(int slot, double low, double high) {
+        if (this.setState == null || slot < 0 || slot >= 4 || !this.connected[slot]) { return false; }
+        Marshal.WriteInt16(this.vib, 0, (short)(int)(XInputBackend.Clamp(low) * 65535.0));
+        Marshal.WriteInt16(this.vib, 2, (short)(int)(XInputBackend.Clamp(high) * 65535.0));
+        return this.setState(slot, this.vib) == 0;
+    }
+
+    public void Shutdown() {
+        if (this.buf != 0) { NativeMemory.Free(this.buf); this.buf = 0; }
+        if (this.vib != 0) { NativeMemory.Free(this.vib); this.vib = 0; }
+    }
+
+    public static double Norm(int v) {
+        double d = v < 0 ? v / 32768.0 : v / 32767.0;
+        return d < -1.0 ? -1.0 : (d > 1.0 ? 1.0 : d);
+    }
+    static double Clamp(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 }

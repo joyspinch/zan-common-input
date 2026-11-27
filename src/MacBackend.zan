@@ -3,32 +3,30 @@ using System.Collections.Generic;
 
 namespace Pad;
 
-// objc 运行时函数指针（经 Interop.Symbol 取得，运行期加载，不需要链接期依赖）。
-public delegate nint PadObjcStrFn(string s);
-public delegate nint PadObjcMsgPtr(nint self, nint sel);
-public delegate nint PadObjcMsgPtrIdx(nint self, nint sel, long idx);
-public delegate nint PadObjcMsgPtrPtr(nint self, nint sel, nint arg);
-public delegate long PadObjcMsgLong(nint self, nint sel);
-public delegate float PadObjcMsgFloat(nint self, nint sel);
-public delegate nint PadObjcVoidPtr();
-public delegate void PadObjcPop(nint p);
+#if MACOS
+// objc 运行时：用 [DllImport] 直接链接 libobjc（每个 macOS 都有）。
+// 不用 Interop.Symbol + delegate：实测 macOS x64（Rosetta）下经 delegate 调 libobjc 会崩，DllImport 两种架构都正常。
+// x64 交叉编译时 Zan 工具链没带 libobjc.tbd，需要 ZAN_LIB_PATH=$(xcrun --show-sdk-path)/usr/lib。
+public class PadObjC {
+    [DllImport("objc", EntryPoint = "objc_getClass")] public static extern nint GetClass(string name);
+    [DllImport("objc", EntryPoint = "sel_registerName")] public static extern nint Sel(string name);
+    [DllImport("objc", EntryPoint = "objc_msgSend")] public static extern nint MsgP(nint self, nint sel);
+    [DllImport("objc", EntryPoint = "objc_msgSend")] public static extern nint MsgPI(nint self, nint sel, long idx);
+    [DllImport("objc", EntryPoint = "objc_msgSend")] public static extern nint MsgPP(nint self, nint sel, nint arg);
+    [DllImport("objc", EntryPoint = "objc_msgSend")] public static extern long MsgL(nint self, nint sel);
+    [DllImport("objc", EntryPoint = "objc_msgSend")] public static extern float MsgF(nint self, nint sel);
+    [DllImport("objc", EntryPoint = "objc_autoreleasePoolPush")] public static extern nint PoolPush();
+    [DllImport("objc", EntryPoint = "objc_autoreleasePoolPop")] public static extern void PoolPop(nint p);
+}
+#endif
 
+#if MACOS
 // macOS：GameController.framework（GCController.extendedGamepad），经 objc_msgSend 直接调用。
 // 支持 Xbox / DualShock 4 / DualSense / Switch Pro / MFi 等系统认得的手柄（macOS 11+）。
 // 震动（CoreHaptics）暂不支持：Rumble 返回 false。
 // 注意：GameController 只在 App 处于前台时投递输入，需要 Cocoa 主循环（GuiHost 已有）。
 public class MacBackend : IPadBackend {
-    nint libObjc;
     nint libGC;
-    PadObjcStrFn getClass;
-    PadObjcStrFn selReg;
-    PadObjcMsgPtr msgP;
-    PadObjcMsgPtrIdx msgPI;
-    PadObjcMsgPtrPtr msgPP;
-    PadObjcMsgLong msgL;
-    PadObjcMsgFloat msgF;
-    PadObjcVoidPtr poolPush;
-    PadObjcPop poolPop;
 
     nint clsController;
     nint sControllers; nint sCount; nint sObjectAtIndex; nint sExtended; nint sResponds;
@@ -48,25 +46,9 @@ public class MacBackend : IPadBackend {
     public string Name() { return "mac-gamecontroller"; }
 
     public bool Init() {
-        this.libObjc = Interop.Load("/usr/lib/libobjc.A.dylib");
         this.libGC = Interop.Load("/System/Library/Frameworks/GameController.framework/GameController");
-        if (this.libObjc == 0 || this.libGC == 0) { this.lastError = "load: " + Interop.LastError(); return false; }
-        nint fGetClass = Interop.Symbol(this.libObjc, "objc_getClass");
-        nint fSel = Interop.Symbol(this.libObjc, "sel_registerName");
-        nint fMsg = Interop.Symbol(this.libObjc, "objc_msgSend");
-        nint fPush = Interop.Symbol(this.libObjc, "objc_autoreleasePoolPush");
-        nint fPop = Interop.Symbol(this.libObjc, "objc_autoreleasePoolPop");
-        if (fGetClass == 0 || fSel == 0 || fMsg == 0 || fPush == 0 || fPop == 0) { this.lastError = "objc symbols"; return false; }
-        this.getClass = (PadObjcStrFn)fGetClass;
-        this.selReg = (PadObjcStrFn)fSel;
-        this.msgP = (PadObjcMsgPtr)fMsg;
-        this.msgPI = (PadObjcMsgPtrIdx)fMsg;
-        this.msgPP = (PadObjcMsgPtrPtr)fMsg;
-        this.msgL = (PadObjcMsgLong)fMsg;
-        this.msgF = (PadObjcMsgFloat)fMsg;
-        this.poolPush = (PadObjcVoidPtr)fPush;
-        this.poolPop = (PadObjcPop)fPop;
-        this.clsController = this.getClass("GCController");
+        if (this.libGC == 0) { this.lastError = "load: " + Interop.LastError(); return false; }
+        this.clsController = PadObjC.GetClass("GCController");
         if (this.clsController == 0) { this.lastError = "no GCController class"; return false; }
         this.sControllers = this.S("controllers");
         this.sCount = this.S("count");
@@ -93,14 +75,14 @@ public class MacBackend : IPadBackend {
     }
 
     public void Poll(PadState[] slots) {
-        nint pool = this.poolPush();
-        nint arr = this.msgP(this.clsController, this.sControllers);
-        long n = arr == 0 ? 0 : this.msgL(arr, this.sCount);
+        nint pool = PadObjC.PoolPush();
+        nint arr = PadObjC.MsgP(this.clsController, this.sControllers);
+        long n = arr == 0 ? 0 : PadObjC.MsgL(arr, this.sCount);
         for (int i = 0; i < Pads.Max; i++) { this.seen[i] = false; }
         for (long k = 0; k < n; k++) {
-            nint ctrl = this.msgPI(arr, this.sObjectAtIndex, k);
+            nint ctrl = PadObjC.MsgPI(arr, this.sObjectAtIndex, k);
             if (ctrl == 0) { continue; }
-            nint pad = this.msgP(ctrl, this.sExtended);
+            nint pad = PadObjC.MsgP(ctrl, this.sExtended);
             if (pad == 0) { continue; }   // 只认扩展手柄（Siri 遥控器等 micro 手柄忽略）
             int slot = this.SlotFor(ctrl);
             if (slot < 0) { continue; }
@@ -108,8 +90,8 @@ public class MacBackend : IPadBackend {
             PadState s = slots[slot];
             s.connected = true;
             if (this.names[slot] == null) {
-                string vn = this.Str(this.msgP(ctrl, this.sVendorName));
-                string cat = this.Responds(ctrl, this.sProductCategory) ? this.Str(this.msgP(ctrl, this.sProductCategory)) : "";
+                string vn = this.Str(PadObjC.MsgP(ctrl, this.sVendorName));
+                string cat = this.Responds(ctrl, this.sProductCategory) ? this.Str(PadObjC.MsgP(ctrl, this.sProductCategory)) : "";
                 s.name = vn != "" ? vn : cat;
                 int lay = Layout.FromName(cat);
                 if (lay == Layout.Generic) { lay = Layout.FromName(vn); }
@@ -123,37 +105,37 @@ public class MacBackend : IPadBackend {
         for (int i = 0; i < Pads.Max; i++) {
             if (!this.seen[i]) { this.slotCtrl[i] = 0; this.names[i] = null; slots[i].connected = false; }
         }
-        this.poolPop(pool);
+        PadObjC.PoolPop(pool);
     }
 
     void ReadPad(nint pad, PadState s) {
-        s.buttons[Btn.South] = this.On(this.msgP(pad, this.sButtonA));
-        s.buttons[Btn.East] = this.On(this.msgP(pad, this.sButtonB));
-        s.buttons[Btn.West] = this.On(this.msgP(pad, this.sButtonX));
-        s.buttons[Btn.North] = this.On(this.msgP(pad, this.sButtonY));
-        s.buttons[Btn.LB] = this.On(this.msgP(pad, this.sLeftShoulder));
-        s.buttons[Btn.RB] = this.On(this.msgP(pad, this.sRightShoulder));
-        s.axes[Axis.LT] = this.Val(this.msgP(pad, this.sLeftTrigger));
-        s.axes[Axis.RT] = this.Val(this.msgP(pad, this.sRightTrigger));
+        s.buttons[Btn.South] = this.On(PadObjC.MsgP(pad, this.sButtonA));
+        s.buttons[Btn.East] = this.On(PadObjC.MsgP(pad, this.sButtonB));
+        s.buttons[Btn.West] = this.On(PadObjC.MsgP(pad, this.sButtonX));
+        s.buttons[Btn.North] = this.On(PadObjC.MsgP(pad, this.sButtonY));
+        s.buttons[Btn.LB] = this.On(PadObjC.MsgP(pad, this.sLeftShoulder));
+        s.buttons[Btn.RB] = this.On(PadObjC.MsgP(pad, this.sRightShoulder));
+        s.axes[Axis.LT] = this.Val(PadObjC.MsgP(pad, this.sLeftTrigger));
+        s.axes[Axis.RT] = this.Val(PadObjC.MsgP(pad, this.sRightTrigger));
         s.buttons[Btn.LT] = false;
         s.buttons[Btn.RT] = false;
-        nint ls = this.msgP(pad, this.sLeftStick);
-        nint rs = this.msgP(pad, this.sRightStick);
+        nint ls = PadObjC.MsgP(pad, this.sLeftStick);
+        nint rs = PadObjC.MsgP(pad, this.sRightStick);
         // GameController 的 Y 轴向上为正；统一成向下为正
-        s.axes[Axis.LX] = this.Val(this.msgP(ls, this.sXAxis));
-        s.axes[Axis.LY] = -this.Val(this.msgP(ls, this.sYAxis));
-        s.axes[Axis.RX] = this.Val(this.msgP(rs, this.sXAxis));
-        s.axes[Axis.RY] = -this.Val(this.msgP(rs, this.sYAxis));
-        nint dp = this.msgP(pad, this.sDpad);
-        s.buttons[Btn.Up] = this.On(this.msgP(dp, this.sUp));
-        s.buttons[Btn.Down] = this.On(this.msgP(dp, this.sDown));
-        s.buttons[Btn.Left] = this.On(this.msgP(dp, this.sLeft));
-        s.buttons[Btn.Right] = this.On(this.msgP(dp, this.sRight));
-        s.buttons[Btn.Start] = this.Responds(pad, this.sMenu) && this.On(this.msgP(pad, this.sMenu));
-        s.buttons[Btn.Back] = this.Responds(pad, this.sOptions) && this.On(this.msgP(pad, this.sOptions));
-        s.buttons[Btn.Guide] = this.Responds(pad, this.sHome) && this.On(this.msgP(pad, this.sHome));
-        s.buttons[Btn.LS] = this.Responds(pad, this.sLeftStickBtn) && this.On(this.msgP(pad, this.sLeftStickBtn));
-        s.buttons[Btn.RS] = this.Responds(pad, this.sRightStickBtn) && this.On(this.msgP(pad, this.sRightStickBtn));
+        s.axes[Axis.LX] = this.Val(PadObjC.MsgP(ls, this.sXAxis));
+        s.axes[Axis.LY] = -this.Val(PadObjC.MsgP(ls, this.sYAxis));
+        s.axes[Axis.RX] = this.Val(PadObjC.MsgP(rs, this.sXAxis));
+        s.axes[Axis.RY] = -this.Val(PadObjC.MsgP(rs, this.sYAxis));
+        nint dp = PadObjC.MsgP(pad, this.sDpad);
+        s.buttons[Btn.Up] = this.On(PadObjC.MsgP(dp, this.sUp));
+        s.buttons[Btn.Down] = this.On(PadObjC.MsgP(dp, this.sDown));
+        s.buttons[Btn.Left] = this.On(PadObjC.MsgP(dp, this.sLeft));
+        s.buttons[Btn.Right] = this.On(PadObjC.MsgP(dp, this.sRight));
+        s.buttons[Btn.Start] = this.Responds(pad, this.sMenu) && this.On(PadObjC.MsgP(pad, this.sMenu));
+        s.buttons[Btn.Back] = this.Responds(pad, this.sOptions) && this.On(PadObjC.MsgP(pad, this.sOptions));
+        s.buttons[Btn.Guide] = this.Responds(pad, this.sHome) && this.On(PadObjC.MsgP(pad, this.sHome));
+        s.buttons[Btn.LS] = this.Responds(pad, this.sLeftStickBtn) && this.On(PadObjC.MsgP(pad, this.sLeftStickBtn));
+        s.buttons[Btn.RS] = this.Responds(pad, this.sRightStickBtn) && this.On(PadObjC.MsgP(pad, this.sRightStickBtn));
     }
 
     public bool Rumble(int slot, double low, double high) { return false; }
@@ -163,24 +145,24 @@ public class MacBackend : IPadBackend {
     }
 
     // ---- helpers ----
-    nint S(string name) { return this.selReg(name); }
+    nint S(string name) { return PadObjC.Sel(name); }
 
     // 按钮用 value（0..1 浮点，nil 安全地返回 0）而不是 isPressed：避免 BOOL 返回值在 x64/arm64 上的宽度差异。
     bool On(nint element) {
         if (element == 0) { return false; }
-        return this.msgF(element, this.sValue) > 0.5f;
+        return PadObjC.MsgF(element, this.sValue) > 0.5f;
     }
     double Val(nint element) {
         if (element == 0) { return 0.0; }
-        return (double)this.msgF(element, this.sValue);
+        return (double)PadObjC.MsgF(element, this.sValue);
     }
     bool Responds(nint obj, nint sel) {
         if (obj == 0) { return false; }
-        return (this.msgPP(obj, this.sResponds, sel) & 0xFF) != 0;
+        return (PadObjC.MsgPP(obj, this.sResponds, sel) & 0xFF) != 0;
     }
     string Str(nint nsstring) {
         if (nsstring == 0) { return ""; }
-        nint c = this.msgP(nsstring, this.sUtf8);
+        nint c = PadObjC.MsgP(nsstring, this.sUtf8);
         if (c == 0) { return ""; }
         return Marshal.PtrToStringUtf8(c);
     }
@@ -193,3 +175,14 @@ public class MacBackend : IPadBackend {
         return -1;
     }
 }
+#else
+// 非 macOS 目标：占位，Init 返回 false（不链接 libobjc）。
+public class MacBackend : IPadBackend {
+    public string lastError = "not macOS";
+    public string Name() { return "mac-gamecontroller"; }
+    public bool Init() { return false; }
+    public void Poll(PadState[] slots) { }
+    public bool Rumble(int slot, double low, double high) { return false; }
+    public void Shutdown() { }
+}
+#endif

@@ -464,7 +464,63 @@ public class PadTest {
         Pads.swapConfirm = false;
     }
 
+    static void TestBackendPure() {
+        // evdev ioctl 编码（对照 linux/input.h 在 64 位上的常量）
+        Ok(EvdevBackend.IOR(0x06, 64) == 0x80404506L, "EVIOCGNAME(64)");
+        Ok(EvdevBackend.IOR(0x02, 8) == 0x80084502L, "EVIOCGID");
+        Ok(EvdevBackend.IOR(0x21, 96) == 0x80604521L, "EVIOCGBIT(EV_KEY,96)");
+        Ok(EvdevBackend.IOR(0x40, 24) == 0x80184540L, "EVIOCGABS(ABS_X)");
+        Ok(EvdevBackend.IOW(0x80, 48) == 0x40304580L, "EVIOCSFF");
+        Near(EvdevBackend.NormAbs(0, -32768, 32767, true), 1.0 / 65535.0, "norm centered mid");
+        Near(EvdevBackend.NormAbs(-32768, -32768, 32767, true), -1.0, "norm min");
+        Near(EvdevBackend.NormAbs(255, 0, 255, false), 1.0, "norm trigger max");
+        Near(EvdevBackend.NormAbs(5, 5, 5, true), 0.0, "norm degenerate");
+        List<string> ig = EvdevBackend.ParseIgnore("0x045e/0x028e, 0x054C/0x09CC");
+        EqI(ig.Count, 2, "ignore count");
+        EqS(ig[1], "054c/09cc", "ignore normalized");
+        EqS(EvdevBackend.IdKey(0x054C, 0x09CC), "054c/09cc", "id key");
+        EqI(EvdevBackend.ParseIgnore(null).Count, 0, "ignore null");
+        // 北/西键：xpad 系 0x133 = 西，PS/Switch 驱动 0x133 = 北
+        EvdevDevice xb = new EvdevDevice();
+        xb.positionalNW = false;
+        EqI(xb.MapKey(0x133), Btn.West, "xpad BTN_X is west");
+        EqI(xb.MapKey(0x134), Btn.North, "xpad BTN_Y is north");
+        EvdevDevice ps = new EvdevDevice();
+        ps.positionalNW = true;
+        EqI(ps.MapKey(0x133), Btn.North, "ps BTN_NORTH");
+        EqI(ps.MapKey(0x130), Btn.South, "south");
+        EqI(ps.MapKey(0x13B), Btn.Start, "start");
+        EqI(ps.MapKey(0x999), -1, "unknown key");
+        ps.absMin[0] = 0; ps.absMax[0] = 255;
+        ps.SetAbs(0, 255);
+        Near(ps.ax[Axis.LX], 1.0, "abs x");
+        ps.absMin[2] = 0; ps.absMax[2] = 1023;
+        ps.SetAbs(2, 1023);
+        Near(ps.ax[Axis.LT], 1.0, "abs z trigger");
+        ps.SetAbs(0x10, -1);
+        EqI(ps.hatX, -1, "hat");
+        ps.SetKey(0x131, true);
+        Ok(ps.btn[Btn.East], "setkey");
+        // XInput 轴归一化
+        Near(XInputBackend.Norm(32767), 1.0, "xinput max");
+        Near(XInputBackend.Norm(-32768), -1.0, "xinput min");
+        Near(XInputBackend.Norm(0), 0.0, "xinput zero");
+        // 在非对应平台上 Init 应安全失败而不是崩溃
+        if (!OperatingSystem.IsWindows()) { Ok(!new XInputBackend().Init(), "xinput init fails off-windows"); }
+        if (!OperatingSystem.IsLinux()) { Ok(!new EvdevBackend().Init(), "evdev init fails off-linux"); }
+        if (OperatingSystem.IsMacOS()) {
+            MacBackend m = new MacBackend();
+            Ok(m.Init(), "mac backend init");
+            PadState[] st = new PadState[Pads.Max];
+            for (int i = 0; i < Pads.Max; i++) { st[i] = new PadState(); }
+            m.Poll(st);
+            Ok(true, "mac poll without runloop does not crash");
+            m.Shutdown();
+        }
+    }
+
     public static void Main() {
+        TestBackendPure();
         TestEdges();
         TestDeadzone();
         TestHotplugMulti();

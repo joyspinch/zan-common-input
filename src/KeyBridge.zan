@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using Game.Foundation.Gui;
 
 namespace Pad;
 
@@ -9,7 +8,10 @@ namespace Pad;
 //
 //   KeyBridge kb = KeyBridge.Default();               // 十字键/左摇杆→方向键，南→回车，东→Esc，Start→Esc
 //   kb.Map(Btn.West, 72);                              // 西键 → H
-//   Update 里：Pads.Update(sec); kb.Pump(host, this);  // 逐个回调 this.Event(host, kind, code)
+//   Update 里：
+//     Pads.Update(sec);
+//     int n = kb.Collect(); for (int i = 0; i < n; i++) { this.Event(host, kb.Kind(i), kb.Code(i)); }
+// （src/ 不依赖 Gui 包，所以没有直接收 GuiHost 的 Pump；这样核心库能单独交叉编译到 win-x64。）
 //
 // 同一键码被多个按钮映射时按引用计数，只在 0→1 发按下、1→0 发抬起。
 // 方向键支持连发（模拟系统键盘自动重复），连发只再发 kind 4。
@@ -72,13 +74,7 @@ public class KeyBridge {
     public int Kind(int i) { return this.qKind[i]; }
     public int Code(int i) { return this.qCode[i]; }
 
-    // Collect 并逐个转发给游戏循环的 Event。
-    public void Pump(GuiHost host, IGuiHostLoop loop) {
-        int n = this.Collect();
-        for (int i = 0; i < n; i++) { loop.Event(host, this.qKind[i], this.qCode[i]); }
-    }
-
-    // 失焦 / 手柄断开时：对仍按住的键补发抬起，返回补发数（之后用 Kind/Code 读或直接 Pump）。
+    // 失焦 / 手柄断开时：对仍按住的键补发抬起，返回补发数（之后用 Kind/Code 读出转发）。
     public int ReleaseAll() {
         this.qKind.Clear();
         this.qCode.Clear();
