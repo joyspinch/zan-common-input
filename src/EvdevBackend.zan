@@ -207,6 +207,8 @@ public class EvdevBackend : IPadBackend {
         if (d.name == null) { d.name = ""; }
         d.layout = Layout.FromVendor(d.vendor, d.product);
         if (d.layout == Layout.Generic) { d.layout = Layout.FromName(d.name); }
+        // SteamOS 游戏模式会设 SteamDeck=1：此时 Steam 虚拟手柄就是 Deck 自带按键，图标用 Deck 风格
+        if (d.vendor == 0x28DE && d.product == 0x11FF && Environment.GetEnvironmentVariable("SteamDeck") == "1") { d.layout = Layout.SteamDeck; }
         d.positionalNW = d.layout == Layout.PlayStation || d.layout == Layout.Switch;
         // EVIOCGABS：value, min, max, fuzz, flat, resolution（s32 ×6）
         int[] want = new int[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0A, 0x10, 0x11 };
