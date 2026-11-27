@@ -1,0 +1,9 @@
+using System;
+namespace Pad;
+public class EvdevBackend : IPadBackend {
+    public string Name() { return "stub"; }
+    public bool Init() { return false; }
+    public void Poll(PadState[] slots) { }
+    public bool Rumble(int slot, double low, double high) { return false; }
+    public void Shutdown() { }
+}

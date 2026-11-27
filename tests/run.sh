@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 无头测试：./tests/run.sh   （PAD_KIT=1 时额外编译 Kit 适配层，需要 ../kit 存在）
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ZAN_HOME="${ZAN_HOME:-$HOME/Desktop/zan-lang}"
+mkdir -p build
+"$ZAN_HOME/build/zanc" tests/pad_test.zan src --auto-stdlib --package-project "$ZAN_HOME" -o build/pad_test 2>&1 \
+  | grep -v -E "debug info with an invalid version|duplicate libraries|nounwind|^Optimization report|^  (Escape|ARC|DCE|Devirt):|^Compiled" || true
+test -x build/pad_test
+./build/pad_test

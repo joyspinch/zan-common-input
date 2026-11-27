@@ -1,0 +1,69 @@
+using System;
+using System.Collections.Generic;
+
+namespace Pad;
+
+// 可注入的虚拟手柄后端：无头测试、自动演示（bot 驱动手柄）、录像回放都用它。
+//   VirtualBackend v = new VirtualBackend();
+//   Pads.Init(v);
+//   v.Connect(0, Layout.PlayStation, "DualSense"); v.Press(0, Btn.South); Pads.Update(1/60.0);
+public class VirtualBackend : IPadBackend {
+    PadState[] pads;
+    public int rumbleCalls;
+    public double[] lastLow;
+    public double[] lastHigh;
+    public bool rumbleSupported = true;
+    public bool initResult = true;
+    public bool shutdownCalled;
+
+    public VirtualBackend() {
+        this.pads = new PadState[Pads.Max];
+        for (int i = 0; i < Pads.Max; i++) { this.pads[i] = new PadState(); }
+        this.lastLow = new double[Pads.Max];
+        this.lastHigh = new double[Pads.Max];
+    }
+
+    public string Name() { return "virtual"; }
+    public bool Init() { return this.initResult; }
+    public void Shutdown() { this.shutdownCalled = true; }
+
+    public void Poll(PadState[] slots) {
+        for (int i = 0; i < slots.Length && i < this.pads.Length; i++) {
+            PadState s = this.pads[i];
+            PadState d = slots[i];
+            d.connected = s.connected;
+            d.name = s.name;
+            d.layout = s.layout;
+            d.vendor = s.vendor;
+            d.product = s.product;
+            for (int b = 0; b < Btn.Count; b++) { d.buttons[b] = s.buttons[b]; }
+            for (int a = 0; a < Axis.Count; a++) { d.axes[a] = s.axes[a]; }
+        }
+    }
+
+    public bool Rumble(int slot, double low, double high) {
+        if (!this.rumbleSupported) { return false; }
+        this.rumbleCalls++;
+        if (slot >= 0 && slot < Pads.Max) { this.lastLow[slot] = low; this.lastHigh[slot] = high; }
+        return true;
+    }
+
+    // ---- 注入 ----
+    public void Connect(int slot, int layout, string name) {
+        PadState s = this.pads[slot];
+        s.Reset();
+        s.connected = true;
+        s.layout = layout;
+        s.name = name;
+    }
+    public void Disconnect(int slot) { this.pads[slot].Reset(); }
+    public void Press(int slot, int b) { this.pads[slot].buttons[b] = true; }
+    public void Release(int slot, int b) { this.pads[slot].buttons[b] = false; }
+    public void Set(int slot, int b, bool down) { this.pads[slot].buttons[b] = down; }
+    public void SetAxis(int slot, int a, double v) { this.pads[slot].axes[a] = v; }
+    public void ReleaseAll(int slot) {
+        for (int b = 0; b < Btn.Count; b++) { this.pads[slot].buttons[b] = false; }
+        for (int a = 0; a < Axis.Count; a++) { this.pads[slot].axes[a] = 0.0; }
+    }
+    public PadState State(int slot) { return this.pads[slot]; }
+}

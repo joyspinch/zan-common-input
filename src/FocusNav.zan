@@ -1,0 +1,194 @@
+using System;
+using System.Collections.Generic;
+
+namespace Pad;
+
+// 即时模式 UI 的"焦点格"：控件每帧登记矩形，方向键/摇杆在控件间按空间位置移动焦点，
+// 确认键激活焦点控件，返回键给 Back()。不依赖任何具体 UI 库（Kit 的适配见 common/input/kit）。
+//
+// 每帧：
+//   nav.Begin();                 // 读手柄（Pads.Any()）+ 已喂入的键盘方向，处理上一帧登记的矩形
+//   int id = nav.Item(x, y, w, h);              // 按绘制顺序登记；或 nav.Item("play", x, y, w, h) 用稳定键
+//   bool focused = nav.Focused(id);             // 画高亮
+//   if (nav.Activated(id) || 鼠标点击) {...}
+//   if (nav.Back()) {...}
+//   nav.End();
+//
+// 一帧延迟：Begin 用的是上一帧登记的矩形（即时模式的通常做法），界面切换的第一帧不会误触发。
+public class FocusNav {
+    public bool wrap = false;             // 到边缘后是否绕回另一侧
+    public bool padEnabled = true;        // 读 Pads.Any()
+    public bool visible;                  // 是否显示焦点框：手柄/键盘导航后为 true，鼠标移动后为 false
+    public int focus = -1;                // 当前焦点下标（本帧登记序号）
+
+    List<double> rx; List<double> ry; List<double> rw; List<double> rh;
+    List<string> keys;
+    List<double> px; List<double> py; List<double> pw; List<double> ph;
+    List<string> pkeys;
+    string focusKey;
+    int moveDir = -1;                     // 本帧移动方向：0 上 1 下 2 左 3 右
+    bool confirm;
+    bool back;
+    bool kUp; bool kDown; bool kLeft; bool kRight; bool kConfirm; bool kBack;
+    double lastMx = -99999;
+    double lastMy = -99999;
+    int frame;
+
+    public FocusNav() {
+        this.rx = new List<double>(); this.ry = new List<double>(); this.rw = new List<double>(); this.rh = new List<double>();
+        this.keys = new List<string>();
+        this.px = new List<double>(); this.py = new List<double>(); this.pw = new List<double>(); this.ph = new List<double>();
+        this.pkeys = new List<string>();
+    }
+
+    // ---- 键盘喂入（可选；游戏在 Event 里收到方向键/回车/Esc 时调用） ----
+    public void FeedKey(int vk) {
+        if (vk == 38) { this.kUp = true; }
+        else if (vk == 40) { this.kDown = true; }
+        else if (vk == 37) { this.kLeft = true; }
+        else if (vk == 39) { this.kRight = true; }
+        else if (vk == 13 || vk == 32) { this.kConfirm = true; }
+        else if (vk == 27) { this.kBack = true; }
+    }
+    // 直接喂一个方向（0 上 1 下 2 左 3 右）/ 确认 / 返回：AI、触摸、测试用。
+    public void FeedDir(int dir) {
+        if (dir == 0) { this.kUp = true; } else if (dir == 1) { this.kDown = true; } else if (dir == 2) { this.kLeft = true; } else if (dir == 3) { this.kRight = true; }
+    }
+    public void FeedConfirm() { this.kConfirm = true; }
+    public void FeedBack() { this.kBack = true; }
+
+    // 鼠标位置：移动了就隐藏焦点框并把焦点跟到鼠标悬停的控件上（键鼠/手柄混用时不打架）。
+    public void Mouse(double mx, double my) {
+        bool moved = this.lastMx > -99990 && (Math.Abs(mx - this.lastMx) > 2 || Math.Abs(my - this.lastMy) > 2);
+        this.lastMx = mx; this.lastMy = my;
+        if (!moved) { return; }
+        this.visible = false;
+        for (int i = 0; i < this.px.Count; i++) {
+            if (mx >= this.px[i] && mx < this.px[i] + this.pw[i] && my >= this.py[i] && my < this.py[i] + this.ph[i]) {
+                this.focus = i;
+                this.focusKey = this.pkeys[i];
+            }
+        }
+    }
+
+    public void Begin() {
+        this.frame++;
+        // 上一帧的登记结果成为本帧导航用的布局
+        List<double> t;
+        t = this.px; this.px = this.rx; this.rx = t; this.rx.Clear();
+        t = this.py; this.py = this.ry; this.ry = t; this.ry.Clear();
+        t = this.pw; this.pw = this.rw; this.rw = t; this.rw.Clear();
+        t = this.ph; this.ph = this.rh; this.rh = t; this.rh.Clear();
+        List<string> tk = this.pkeys; this.pkeys = this.keys; this.keys = tk; this.keys.Clear();
+
+        int n = this.px.Count;
+        // 用稳定键恢复焦点（列表增删后下标会变）
+        if (this.focusKey != null) {
+            for (int i = 0; i < n; i++) { if (this.pkeys[i] == this.focusKey) { this.focus = i; break; } }
+        }
+        if (this.focus >= n) { this.focus = n - 1; }
+
+        bool up = this.kUp; bool down = this.kDown; bool left = this.kLeft; bool right = this.kRight;
+        bool ok = this.kConfirm; bool bk = this.kBack;
+        if (this.padEnabled) {
+            Gamepad g = Pads.Any();
+            if (g.connected) {
+                up = up || g.NavRepeat(Btn.Up);
+                down = down || g.NavRepeat(Btn.Down);
+                left = left || g.NavRepeat(Btn.Left);
+                right = right || g.NavRepeat(Btn.Right);
+                ok = ok || g.Pressed(Pads.ConfirmButton());
+                bk = bk || g.Pressed(Pads.BackButton());
+            }
+        }
+        this.kUp = false; this.kDown = false; this.kLeft = false; this.kRight = false; this.kConfirm = false; this.kBack = false;
+
+        this.moveDir = up ? 0 : (down ? 1 : (left ? 2 : (right ? 3 : -1)));
+        this.confirm = false;
+        this.back = bk;
+        if (this.moveDir >= 0 || ok) {
+            bool wasHidden = !this.visible || this.focus < 0;
+            this.visible = true;
+            if (this.focus < 0 && n > 0) {
+                this.focus = 0;           // 第一次按方向键：只亮出焦点，不移动
+            } else if (this.moveDir >= 0 && n > 0) {
+                if (!wasHidden) { this.focus = this.Step(this.focus, this.moveDir); }
+            } else if (ok && this.focus >= 0 && !wasHidden) {
+                this.confirm = true;
+            }
+            if (ok && wasHidden && this.focus >= 0) { this.confirm = false; }
+        }
+        if (this.focus >= 0 && this.focus < n) { this.focusKey = this.pkeys[this.focus]; }
+    }
+
+    // 登记控件，返回本帧下标。
+    public int Item(double x, double y, double w, double h) { return this.Item(null, x, y, w, h); }
+    public int Item(string key, double x, double y, double w, double h) {
+        int id = this.rx.Count;
+        this.rx.Add(x); this.ry.Add(y); this.rw.Add(w); this.rh.Add(h);
+        this.keys.Add(key == null ? "#" + Convert.ToString(id) : key);
+        return id;
+    }
+
+    public bool Focused(int id) { return this.focus == id && id >= 0; }
+    // 焦点框是否应画出来（手柄/键盘模式）。
+    public bool ShowFocus(int id) { return this.visible && this.focus == id && id >= 0; }
+    public bool Activated(int id) { return this.confirm && this.focus == id && id >= 0; }
+    public bool Back() { return this.back; }
+    // 本帧焦点移动方向：-1 没动，0 上 1 下 2 左 3 右（用于播放音效）。
+    public int Moved() { return this.moveDir; }
+    public void SetFocus(int id) { this.focus = id; this.focusKey = null; }
+    public void SetFocusKey(string key) { this.focusKey = key; }
+    // 换界面时调用：清空焦点，不保留上一屏的布局。
+    public void Reset() {
+        this.focus = -1; this.focusKey = null; this.px.Clear(); this.py.Clear(); this.pw.Clear(); this.ph.Clear(); this.pkeys.Clear();
+        this.rx.Clear(); this.ry.Clear(); this.rw.Clear(); this.rh.Clear(); this.keys.Clear();
+    }
+    public void End() { }
+
+    public int Count() { return this.px.Count; }
+    // 焦点控件矩形（上一帧登记），没有焦点返回 false。
+    public bool FocusRect(double[] outXYWH) {
+        if (this.focus < 0 || this.focus >= this.px.Count) { return false; }
+        outXYWH[0] = this.px[this.focus]; outXYWH[1] = this.py[this.focus]; outXYWH[2] = this.pw[this.focus]; outXYWH[3] = this.ph[this.focus];
+        return true;
+    }
+
+    // 空间导航：在方向半平面内找"主轴距离 + 2×横向偏移"最小的控件。
+    int Step(int from, int dir) {
+        int n = this.px.Count;
+        if (from < 0 || from >= n) { return n > 0 ? 0 : -1; }
+        double cx = this.px[from] + this.pw[from] / 2;
+        double cy = this.py[from] + this.ph[from] / 2;
+        int best = -1;
+        double bestScore = 1e18;
+        for (int i = 0; i < n; i++) {
+            if (i == from) { continue; }
+            double x = this.px[i] + this.pw[i] / 2;
+            double y = this.py[i] + this.ph[i] / 2;
+            double main = dir == 0 ? cy - y : (dir == 1 ? y - cy : (dir == 2 ? cx - x : x - cx));
+            double side = dir < 2 ? Math.Abs(x - cx) : Math.Abs(y - cy);
+            if (main <= 1.0) { continue; }
+            // 与当前控件在横向上重叠的优先（同一列/行）
+            double overlap = dir < 2
+                ? Math.Min(this.px[from] + this.pw[from], this.px[i] + this.pw[i]) - Math.Max(this.px[from], this.px[i])
+                : Math.Min(this.py[from] + this.ph[from], this.py[i] + this.ph[i]) - Math.Max(this.py[from], this.py[i]);
+            double score = main + side * 2.0 - (overlap > 0 ? 100000.0 : 0.0);
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        if (best >= 0) { return best; }
+        if (!this.wrap) { return from; }
+        // 绕回：找反方向最远、横向最近的
+        double far = -1e18;
+        for (int i = 0; i < n; i++) {
+            if (i == from) { continue; }
+            double x = this.px[i] + this.pw[i] / 2;
+            double y = this.py[i] + this.ph[i] / 2;
+            double main = dir == 0 ? y - cy : (dir == 1 ? cy - y : (dir == 2 ? x - cx : cx - x));
+            double side = dir < 2 ? Math.Abs(x - cx) : Math.Abs(y - cy);
+            double score = main - side * 2.0;
+            if (main > 1.0 && score > far) { far = score; best = i; }
+        }
+        return best >= 0 ? best : from;
+    }
+}

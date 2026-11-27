@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+
+namespace Pad;
+
+// 一个逻辑手柄：当前帧 / 上一帧按钮、带死区的轴、导航方向（十字键 + 左摇杆，带连发）。
+// 由 Pads.Update 刷新；游戏只读。
+public class Gamepad {
+    public int slot;
+    public bool connected;
+    public string name;
+    public int layout;
+    public int vendor;
+    public int product;
+
+    // 死区：摇杆为径向死区（并重新缩放到 0..1），扳机为线性死区。
+    public double stickDeadzone = 0.2;
+    public double triggerDeadzone = 0.08;
+    public double triggerPress = 0.5;      // 扳机数字化阈值（Btn.LT / Btn.RT）
+    public double navPress = 0.5;          // 摇杆当方向键：按下阈值
+    public double navRelease = 0.35;       // 摇杆当方向键：松开阈值（滞回，防抖）
+    public double repeatDelay = 0.40;      // 导航连发：首次延迟（秒）
+    public double repeatRate = 0.08;       // 导航连发：间隔（秒）
+
+    bool[] cur;
+    bool[] prev;
+    double[] raw;
+    double[] ax;
+    bool[] nav;        // 0 上 1 下 2 左 3 右
+    bool[] navPrev;
+    bool[] navFire;
+    double[] navHeld;
+    double[] navNext;
+    bool wasConnected;
+    bool justConn;
+    bool justDisc;
+
+    public Gamepad(int slot) {
+        this.slot = slot;
+        this.name = "";
+        this.layout = Layout.Generic;
+        this.cur = new bool[Btn.Count];
+        this.prev = new bool[Btn.Count];
+        this.raw = new double[Axis.Count];
+        this.ax = new double[Axis.Count];
+        this.nav = new bool[4];
+        this.navPrev = new bool[4];
+        this.navFire = new bool[4];
+        this.navHeld = new double[4];
+        this.navNext = new double[4];
+    }
+
+    // ---- 查询 ----
+    public bool Down(int b) { return b >= 0 && b < Btn.Count && this.cur[b]; }
+    public bool Pressed(int b) { return b >= 0 && b < Btn.Count && this.cur[b] && !this.prev[b]; }
+    public bool Released(int b) { return b >= 0 && b < Btn.Count && !this.cur[b] && this.prev[b]; }
+    public double Axis(int a) { return a >= 0 && a < Pad.Axis.Count ? this.ax[a] : 0.0; }
+    public double RawAxis(int a) { return a >= 0 && a < Pad.Axis.Count ? this.raw[a] : 0.0; }
+    public double LX() { return this.ax[Pad.Axis.LX]; }
+    public double LY() { return this.ax[Pad.Axis.LY]; }
+    public double RX() { return this.ax[Pad.Axis.RX]; }
+    public double RY() { return this.ax[Pad.Axis.RY]; }
+    public double LT() { return this.ax[Pad.Axis.LT]; }
+    public double RT() { return this.ax[Pad.Axis.RT]; }
+    public bool JustConnected() { return this.justConn; }
+    public bool JustDisconnected() { return this.justDisc; }
+
+    // 本帧是否有任何按钮刚按下 / 摇杆推出死区（用于"按任意键"与提示图标切换）。
+    public bool AnyActivity() {
+        for (int i = 0; i < Btn.Count; i++) { if (this.cur[i] && !this.prev[i]) { return true; } }
+        for (int i = 0; i < 4; i++) { if (Math.Abs(this.ax[i]) > 0.5) { return true; } }
+        return false;
+    }
+    public bool AnyPressed() {
+        for (int i = 0; i < Btn.Count; i++) { if (this.cur[i] && !this.prev[i]) { return true; } }
+        return false;
+    }
+
+    // 导航方向（Btn.Up/Down/Left/Right）：十字键或左摇杆。
+    public bool NavDown(int dirBtn) { int d = dirBtn - Btn.Up; return d >= 0 && d < 4 && this.nav[d]; }
+    // 刚按下（无连发）。
+    public bool NavPressed(int dirBtn) { int d = dirBtn - Btn.Up; return d >= 0 && d < 4 && this.nav[d] && !this.navPrev[d]; }
+    // 刚按下或连发触发（菜单移动用这个）。
+    public bool NavRepeat(int dirBtn) { int d = dirBtn - Btn.Up; return d >= 0 && d < 4 && this.navFire[d]; }
+
+    // ---- 由 Pads 调用 ----
+    public void Apply(PadState s, double dt) {
+        for (int i = 0; i < Btn.Count; i++) { this.prev[i] = this.cur[i]; }
+        this.justConn = s.connected && !this.wasConnected;
+        this.justDisc = !s.connected && this.wasConnected;
+        this.wasConnected = s.connected;
+        this.connected = s.connected;
+        if (!s.connected) {
+            for (int i = 0; i < Btn.Count; i++) { this.cur[i] = false; }
+            for (int i = 0; i < Pad.Axis.Count; i++) { this.raw[i] = 0.0; this.ax[i] = 0.0; }
+            this.UpdateNav(dt);
+            return;
+        }
+        this.name = s.name == null ? "" : s.name;
+        this.layout = s.layout;
+        this.vendor = s.vendor;
+        this.product = s.product;
+        for (int i = 0; i < Pad.Axis.Count; i++) { this.raw[i] = s.axes[i]; }
+        Gamepad.Stick(this.raw[0], this.raw[1], this.stickDeadzone, this.ax, 0);
+        Gamepad.Stick(this.raw[2], this.raw[3], this.stickDeadzone, this.ax, 2);
+        this.ax[4] = Gamepad.Trigger(this.raw[4], this.triggerDeadzone);
+        this.ax[5] = Gamepad.Trigger(this.raw[5], this.triggerDeadzone);
+        for (int i = 0; i < Btn.Count; i++) { this.cur[i] = s.buttons[i]; }
+        // 扳机：后端只给模拟量时由此数字化；只给按钮时补模拟量。
+        if (this.raw[4] >= this.triggerPress) { this.cur[Btn.LT] = true; }
+        if (this.raw[5] >= this.triggerPress) { this.cur[Btn.RT] = true; }
+        if (this.cur[Btn.LT] && this.ax[4] == 0.0) { this.ax[4] = 1.0; }
+        if (this.cur[Btn.RT] && this.ax[5] == 0.0) { this.ax[5] = 1.0; }
+        this.UpdateNav(dt);
+    }
+
+    // 合并：多个手柄 OR 按钮、轴取绝对值最大者（"任意手柄"用）。
+    public void MergeFrom(Gamepad[] pads, double dt) {
+        for (int i = 0; i < Btn.Count; i++) { this.prev[i] = this.cur[i]; this.cur[i] = false; }
+        for (int i = 0; i < Pad.Axis.Count; i++) { this.ax[i] = 0.0; this.raw[i] = 0.0; }
+        bool any = false;
+        for (int p = 0; p < pads.Length; p++) {
+            Gamepad g = pads[p];
+            if (!g.connected) { continue; }
+            if (!any) { this.name = g.name; this.layout = g.layout; this.vendor = g.vendor; this.product = g.product; }
+            any = true;
+            for (int i = 0; i < Btn.Count; i++) { if (g.cur[i]) { this.cur[i] = true; } }
+            for (int i = 0; i < Pad.Axis.Count; i++) {
+                if (Math.Abs(g.ax[i]) > Math.Abs(this.ax[i])) { this.ax[i] = g.ax[i]; }
+                if (Math.Abs(g.raw[i]) > Math.Abs(this.raw[i])) { this.raw[i] = g.raw[i]; }
+            }
+        }
+        this.justConn = any && !this.wasConnected;
+        this.justDisc = !any && this.wasConnected;
+        this.wasConnected = any;
+        this.connected = any;
+        this.UpdateNav(dt);
+    }
+
+    public void SetLayout(int l) { this.layout = l; }
+
+    void UpdateNav(double dt) {
+        double x = this.raw[0];
+        double y = this.raw[1];
+        for (int d = 0; d < 4; d++) {
+            this.navPrev[d] = this.nav[d];
+            double v = d == 0 ? -y : (d == 1 ? y : (d == 2 ? -x : x));
+            bool stick = this.nav[d] ? v > this.navRelease : v > this.navPress;
+            // 斜推时只取主方向，避免菜单里同时上 + 右
+            if (stick) {
+                double main = Math.Abs(d < 2 ? y : x);
+                double other = Math.Abs(d < 2 ? x : y);
+                if (other > main * 1.25 && !this.nav[d]) { stick = false; }
+            }
+            bool dpad = this.cur[Btn.Up + d];
+            this.nav[d] = dpad || stick;
+            this.navFire[d] = false;
+            if (this.nav[d] && !this.navPrev[d]) {
+                this.navFire[d] = true;
+                this.navHeld[d] = 0.0;
+                this.navNext[d] = this.repeatDelay;
+            } else if (this.nav[d]) {
+                this.navHeld[d] = this.navHeld[d] + dt;
+                if (this.navHeld[d] >= this.navNext[d]) {
+                    this.navFire[d] = true;
+                    this.navNext[d] = this.navNext[d] + this.repeatRate;
+                }
+            }
+        }
+    }
+
+    // 径向死区 + 重新缩放，写入 dst[o], dst[o+1]。
+    public static void Stick(double x, double y, double dz, double[] dst, int o) {
+        double m = Math.Sqrt(x * x + y * y);
+        if (m <= dz || m <= 0.0) { dst[o] = 0.0; dst[o + 1] = 0.0; return; }
+        double n = (m - dz) / (1.0 - dz);
+        if (n > 1.0) { n = 1.0; }
+        dst[o] = x / m * n;
+        dst[o + 1] = y / m * n;
+    }
+
+    public static double Trigger(double v, double dz) {
+        if (v <= dz) { return 0.0; }
+        double n = (v - dz) / (1.0 - dz);
+        return n > 1.0 ? 1.0 : n;
+    }
+}

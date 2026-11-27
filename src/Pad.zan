@@ -1,0 +1,136 @@
+using System;
+using System.Collections.Generic;
+
+namespace Pad;
+
+// 标准手柄按钮（按物理位置命名，与 Xbox/PS/Switch 无关）。
+// South=Xbox A / PS × / Switch B；East=Xbox B / PS ○ / Switch A；
+// West=Xbox X / PS □ / Switch Y；North=Xbox Y / PS △ / Switch X。
+public class Btn {
+    public const int South = 0;
+    public const int East = 1;
+    public const int West = 2;
+    public const int North = 3;
+    public const int LB = 4;       // 左肩键 L1 / L
+    public const int RB = 5;       // 右肩键 R1 / R
+    public const int LT = 6;       // 左扳机（数字化：模拟量 > 0.5）L2 / ZL
+    public const int RT = 7;       // 右扳机 R2 / ZR
+    public const int Back = 8;     // View / Share(Create) / −
+    public const int Start = 9;    // Menu / Options / +
+    public const int LS = 10;      // 左摇杆按下 L3
+    public const int RS = 11;      // 右摇杆按下 R3
+    public const int Up = 12;      // 十字键
+    public const int Down = 13;
+    public const int Left = 14;
+    public const int Right = 15;
+    public const int Guide = 16;   // Xbox / PS / Home 键（很多平台拿不到，别依赖）
+    public const int Count = 17;
+
+    public static string Name(int b) {
+        string[] n = new string[] { "South", "East", "West", "North", "LB", "RB", "LT", "RT", "Back", "Start", "LS", "RS", "Up", "Down", "Left", "Right", "Guide" };
+        if (b < 0 || b >= Btn.Count) { return "?"; }
+        return n[b];
+    }
+}
+
+// 轴：摇杆 -1..1（+X 向右，+Y 向下，与屏幕坐标一致），扳机 0..1。
+public class Axis {
+    public const int LX = 0;
+    public const int LY = 1;
+    public const int RX = 2;
+    public const int RY = 3;
+    public const int LT = 4;
+    public const int RT = 5;
+    public const int Count = 6;
+}
+
+// 按钮提示图标所用的布局家族。
+public class Layout {
+    public const int Xbox = 0;
+    public const int PlayStation = 1;
+    public const int Switch = 2;
+    public const int Generic = 3;    // 未识别：按 Xbox 风格显示
+    public const int SteamDeck = 4;  // Deck 内置手柄：A/B/X/Y 与 Xbox 同位置
+
+    public static string Name(int l) {
+        if (l == Layout.Xbox) { return "Xbox"; }
+        if (l == Layout.PlayStation) { return "PlayStation"; }
+        if (l == Layout.Switch) { return "Switch"; }
+        if (l == Layout.SteamDeck) { return "SteamDeck"; }
+        return "Generic";
+    }
+
+    // 按 USB/蓝牙 厂商 ID 推断（evdev / HID 用）。
+    public static int FromVendor(int vendor, int product) {
+        if (vendor == 0x054C) { return Layout.PlayStation; }   // Sony
+        if (vendor == 0x057E) { return Layout.Switch; }        // Nintendo
+        if (vendor == 0x045E) { return Layout.Xbox; }          // Microsoft
+        if (vendor == 0x28DE) {                                // Valve
+            if (product == 0x1205) { return Layout.SteamDeck; }
+            return Layout.Xbox;                                 // Steam Virtual Gamepad 等
+        }
+        return Layout.Generic;
+    }
+
+    // 按设备名 / productCategory 推断（macOS GameController、evdev 名称兜底）。
+    public static int FromName(string s) {
+        if (s == null) { return Layout.Generic; }
+        string t = s.ToLower();
+        if (t.Contains("dualsense") || t.Contains("dualshock") || t.Contains("playstation") || t.Contains("sony") || t.Contains("ps4") || t.Contains("ps5")) { return Layout.PlayStation; }
+        if (t.Contains("switch") || t.Contains("joy-con") || t.Contains("nintendo") || t.Contains("pro controller")) { return Layout.Switch; }
+        if (t.Contains("steam deck")) { return Layout.SteamDeck; }
+        if (t.Contains("xbox") || t.Contains("x-box") || t.Contains("xinput") || t.Contains("steam")) { return Layout.Xbox; }
+        return Layout.Generic;
+    }
+}
+
+// 后端每帧写入的原始快照（一个槽位一个）。后端只管填这里，
+// 死区、边沿、合并都由 Pads/Gamepad 统一处理。
+public class PadState {
+    public bool connected;
+    public string name;
+    public int layout;
+    public int vendor;
+    public int product;
+    public bool[] buttons;
+    public double[] axes;     // 摇杆 -1..1（+Y 向下），扳机 0..1；未做死区
+
+    public PadState() {
+        this.name = "";
+        this.layout = Layout.Generic;
+        this.buttons = new bool[Btn.Count];
+        this.axes = new double[Axis.Count];
+    }
+
+    public void Reset() {
+        this.connected = false;
+        this.name = "";
+        this.layout = Layout.Generic;
+        this.vendor = 0;
+        this.product = 0;
+        for (int i = 0; i < Btn.Count; i++) { this.buttons[i] = false; }
+        for (int i = 0; i < Axis.Count; i++) { this.axes[i] = 0.0; }
+    }
+}
+
+// 平台后端。Poll 每帧调用一次，把最多 slots.Length 个手柄写入固定槽位；
+// 同一物理手柄在拔出前应保持同一槽位（热插拔时其余手柄不挪位）。
+public interface IPadBackend {
+    string Name();
+    bool Init();
+    void Poll(PadState[] slots);
+    // low=低频大马达，high=高频小马达，0..1。不支持返回 false。
+    bool Rumble(int slot, double low, double high);
+    void Shutdown();
+}
+
+// 永远没有手柄的后端（不支持的平台或初始化失败时兜底）。
+public class NullBackend : IPadBackend {
+    public string Name() { return "none"; }
+    public bool Init() { return true; }
+    public void Poll(PadState[] slots) {
+        for (int i = 0; i < slots.Length; i++) { slots[i].connected = false; }
+    }
+    public bool Rumble(int slot, double low, double high) { return false; }
+    public void Shutdown() { }
+}

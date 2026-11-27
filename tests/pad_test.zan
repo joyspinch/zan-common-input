@@ -1,0 +1,485 @@
+using System;
+using System.Collections.Generic;
+using Game.Foundation;
+using Pad;
+
+// common/input 无头测试：用 VirtualBackend 注入手柄，覆盖
+// 边沿、死区、扳机数字化、热插拔、多手柄合并、导航连发、震动计时、
+// 布局与提示文字、InputMap 对接（键盘 OR 手柄）、KeyBridge 键码桥、FocusNav 焦点格。
+// 判据：打印 "pad_test OK"。
+public class PadTest {
+    static int failures = 0;
+    static int checks = 0;
+    const double Dt = 1.0 / 60.0;
+
+    static void Ok(bool cond, string label) {
+        checks = checks + 1;
+        if (!cond) { failures = failures + 1; Console.WriteLine("FAIL " + label); }
+    }
+    static void Near(double got, double want, string label) {
+        Ok(Math.Abs(got - want) < 1e-6, label + " got=" + Convert.ToString(got) + " want=" + Convert.ToString(want));
+    }
+    static void EqI(int got, int want, string label) {
+        Ok(got == want, label + " got=" + Convert.ToString(got) + " want=" + Convert.ToString(want));
+    }
+    static void EqS(string got, string want, string label) {
+        Ok(got == want, label + " got=" + got + " want=" + want);
+    }
+
+    static VirtualBackend Fresh() {
+        VirtualBackend v = new VirtualBackend();
+        Pads.layoutOverride = -1;
+        Pads.swapConfirm = false;
+        Pads.rumbleEnabled = true;
+        Pads.rumbleScale = 1.0;
+        Ok(Pads.Init(v), "init virtual");
+        return v;
+    }
+
+    static void TestEdges() {
+        VirtualBackend v = Fresh();
+        EqS(Pads.BackendName(), "virtual", "backend name");
+        Pads.Update(Dt);
+        EqI(Pads.Count(), 0, "no pads");
+        Ok(!Pads.Any().connected, "any disconnected");
+        v.Connect(0, Layout.Xbox, "Xbox Wireless Controller");
+        Pads.Update(Dt);
+        Gamepad g = Pads.Get(0);
+        Ok(g.connected && g.JustConnected(), "just connected");
+        EqI(Pads.Count(), 1, "one pad");
+        EqI(Pads.First(), 0, "first slot");
+        v.Press(0, Btn.South);
+        Pads.Update(Dt);
+        Ok(g.Down(Btn.South) && g.Pressed(Btn.South) && !g.Released(Btn.South), "pressed edge");
+        Ok(!g.JustConnected(), "connected edge cleared");
+        Pads.Update(Dt);
+        Ok(g.Down(Btn.South) && !g.Pressed(Btn.South), "held no edge");
+        v.Release(0, Btn.South);
+        Pads.Update(Dt);
+        Ok(!g.Down(Btn.South) && g.Released(Btn.South), "released edge");
+        Pads.Update(Dt);
+        Ok(!g.Released(Btn.South), "released cleared");
+        Ok(!g.Down(-1) && !g.Pressed(99), "out of range safe");
+    }
+
+    static void TestDeadzone() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        v.SetAxis(0, Axis.LX, 0.15);
+        v.SetAxis(0, Axis.LY, 0.0);
+        Pads.Update(Dt);
+        Gamepad g = Pads.Get(0);
+        Near(g.LX(), 0.0, "inside deadzone");
+        Near(g.RawAxis(Axis.LX), 0.15, "raw kept");
+        v.SetAxis(0, Axis.LX, 1.0);
+        Pads.Update(Dt);
+        Near(g.LX(), 1.0, "full push");
+        v.SetAxis(0, Axis.LX, 0.6);
+        Pads.Update(Dt);
+        Near(g.LX(), (0.6 - 0.2) / 0.8, "rescaled");
+        // 径向：对角 (0.15,0.15) 模长 0.212 > 0.2，方向保持
+        v.SetAxis(0, Axis.LX, 0.15); v.SetAxis(0, Axis.LY, 0.15);
+        Pads.Update(Dt);
+        Ok(g.LX() > 0 && Math.Abs(g.LX() - g.LY()) < 1e-9, "radial keeps direction");
+        v.SetAxis(0, Axis.LX, 0.9); v.SetAxis(0, Axis.LY, 0.9);
+        Pads.Update(Dt);
+        Ok(Math.Sqrt(g.LX() * g.LX() + g.LY() * g.LY()) <= 1.0 + 1e-9, "clamped to unit circle");
+        g.stickDeadzone = 0.0;
+        v.SetAxis(0, Axis.LX, 0.1); v.SetAxis(0, Axis.LY, 0.0);
+        Pads.Update(Dt);
+        Near(g.LX(), 0.1, "deadzone configurable");
+        // 扳机
+        v.SetAxis(0, Axis.RT, 0.05);
+        Pads.Update(Dt);
+        Near(g.RT(), 0.0, "trigger deadzone");
+        Ok(!g.Down(Btn.RT), "trigger not pressed");
+        v.SetAxis(0, Axis.RT, 0.7);
+        Pads.Update(Dt);
+        Ok(g.Down(Btn.RT) && g.Pressed(Btn.RT), "trigger digital");
+        Ok(g.RT() > 0.6, "trigger analog");
+        v.SetAxis(0, Axis.RT, 0.0);
+        v.Press(0, Btn.LT);
+        Pads.Update(Dt);
+        Near(g.LT(), 1.0, "digital-only trigger gives analog 1");
+    }
+
+    static void TestHotplugMulti() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "a");
+        v.Connect(2, Layout.PlayStation, "DualSense Wireless Controller");
+        Pads.Update(Dt);
+        EqI(Pads.Count(), 2, "two pads");
+        EqI(Pads.Get(2).layout, Layout.PlayStation, "slot2 layout");
+        v.Press(2, Btn.East);
+        v.SetAxis(0, Axis.LX, -0.3);
+        v.SetAxis(2, Axis.LX, 0.9);
+        Pads.Update(Dt);
+        Gamepad any = Pads.Any();
+        Ok(any.Pressed(Btn.East), "merged button");
+        Ok(any.LX() > 0.8, "merged axis takes max abs");
+        EqI(Pads.LastActive(), 2, "last active slot");
+        EqI(Pads.ActiveLayout(), Layout.PlayStation, "active layout follows last used");
+        v.Disconnect(2);
+        Pads.Update(Dt);
+        Gamepad g2 = Pads.Get(2);
+        Ok(!g2.connected && g2.JustDisconnected(), "just disconnected");
+        Ok(g2.Released(Btn.East), "disconnect releases buttons");
+        Ok(!g2.Down(Btn.East), "disconnect clears down");
+        EqI(Pads.Count(), 1, "one left");
+        Ok(Pads.Any().connected, "any still connected");
+        Ok(Pads.Get(0).connected, "slot0 kept its slot");
+        v.Disconnect(0);
+        Pads.Update(Dt);
+        Ok(!Pads.Any().connected && Pads.Any().JustDisconnected(), "any disconnected edge");
+        Ok(Pads.Get(-1) == Pads.Any(), "Get(-1) is Any");
+    }
+
+    static void TestNavRepeat() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        Gamepad g = Pads.Get(0);
+        v.SetAxis(0, Axis.LY, 0.6);   // 摇杆下推
+        Pads.Update(Dt);
+        Ok(g.NavDown(Btn.Down) && g.NavPressed(Btn.Down) && g.NavRepeat(Btn.Down), "stick nav press");
+        int fires = 0;
+        // 1 秒：首发 + 0.4s 后每 0.08s 一次 ≈ 1 + 8
+        for (int i = 0; i < 60; i++) { Pads.Update(Dt); if (g.NavRepeat(Btn.Down)) { fires++; } }
+        Ok(fires >= 7 && fires <= 9, "repeat count " + Convert.ToString(fires));
+        v.SetAxis(0, Axis.LY, 0.4);   // 滞回：0.4 > 0.35 仍按住
+        Pads.Update(Dt);
+        Ok(g.NavDown(Btn.Down), "hysteresis hold");
+        v.SetAxis(0, Axis.LY, 0.3);
+        Pads.Update(Dt);
+        Ok(!g.NavDown(Btn.Down), "hysteresis release");
+        v.SetAxis(0, Axis.LY, 0.4);
+        Pads.Update(Dt);
+        Ok(!g.NavDown(Btn.Down), "below press threshold");
+        // 斜推只取主方向
+        v.SetAxis(0, Axis.LX, 0.9); v.SetAxis(0, Axis.LY, -0.55);
+        Pads.Update(Dt);
+        Ok(g.NavDown(Btn.Right) && !g.NavDown(Btn.Up), "diagonal picks main axis");
+        v.ReleaseAll(0);
+        v.Press(0, Btn.Left);
+        Pads.Update(Dt);
+        Ok(g.NavPressed(Btn.Left), "dpad nav");
+    }
+
+    static void TestRumble() {
+        VirtualBackend v = Fresh();
+        Ok(!Pads.Rumble(0, 1, 1, 0.5), "no pad no rumble");
+        v.Connect(0, Layout.Xbox, "x");
+        Pads.Update(Dt);
+        Ok(Pads.Rumble(0, 0.8, 0.3, 0.1), "rumble accepted");
+        Near(v.lastLow[0], 0.8, "low motor");
+        Near(v.lastHigh[0], 0.3, "high motor");
+        for (int i = 0; i < 8; i++) { Pads.Update(Dt); }
+        Near(v.lastLow[0], 0.0, "auto stop after duration");
+        Pads.rumbleScale = 0.5;
+        Pads.Rumble(-1, 1.0, 1.0, 1.0);
+        Near(v.lastLow[0], 0.5, "rumble scale");
+        Pads.rumbleEnabled = false;
+        Ok(!Pads.Rumble(0, 1, 1, 1), "rumble disabled");
+        Pads.Shutdown();
+        Near(v.lastLow[0], 0.0, "shutdown stops rumble");
+        Ok(v.shutdownCalled, "backend shutdown");
+        VirtualBackend bad = new VirtualBackend();
+        bad.initResult = false;
+        Ok(!Pads.Init(bad), "failing backend reported");
+        EqS(Pads.BackendName(), "none", "falls back to null backend");
+    }
+
+    static void TestLayoutGlyph() {
+        EqI(Layout.FromVendor(0x054C, 0x0CE6), Layout.PlayStation, "sony vid");
+        EqI(Layout.FromVendor(0x057E, 0x2009), Layout.Switch, "nintendo vid");
+        EqI(Layout.FromVendor(0x045E, 0x0B13), Layout.Xbox, "ms vid");
+        EqI(Layout.FromVendor(0x28DE, 0x1205), Layout.SteamDeck, "deck");
+        EqI(Layout.FromVendor(0x28DE, 0x11FF), Layout.Xbox, "steam virtual");
+        EqI(Layout.FromVendor(0x1234, 1), Layout.Generic, "unknown vid");
+        EqI(Layout.FromName("DualSense Wireless Controller"), Layout.PlayStation, "name ps5");
+        EqI(Layout.FromName("Pro Controller"), Layout.Switch, "name switch pro");
+        EqI(Layout.FromName("Xbox Wireless Controller"), Layout.Xbox, "name xbox");
+        EqI(Layout.FromName("Steam Virtual Gamepad"), Layout.Xbox, "name steam virtual");
+        EqI(Layout.FromName(null), Layout.Generic, "name null");
+        EqS(Glyph.Label(Layout.Xbox, Btn.South), "A", "xbox south");
+        EqS(Glyph.Label(Layout.PlayStation, Btn.South), "×", "ps south");
+        EqS(Glyph.Label(Layout.Switch, Btn.South), "B", "switch south is B");
+        EqS(Glyph.Label(Layout.Switch, Btn.East), "A", "switch east is A");
+        EqS(Glyph.Label(Layout.PlayStation, Btn.RT), "R2", "ps r2");
+        EqS(Glyph.Ascii(Layout.PlayStation, Btn.North), "Triangle", "ascii ps");
+        EqS(Glyph.Key(Layout.Switch, Btn.LB), "ns_lb", "atlas key");
+        Ok(Glyph.Color(Layout.Xbox, Btn.South) != Glyph.Color(Layout.Xbox, Btn.East), "colors differ");
+        EqS(Glyph.Hint(Layout.Xbox, Btn.South, "确认"), "A 确认", "hint");
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        Pads.Update(Dt);
+        Pads.layoutOverride = Layout.PlayStation;
+        Pads.Update(Dt);
+        EqI(Pads.ActiveLayout(), Layout.PlayStation, "override");
+        EqI(Pads.Get(0).layout, Layout.PlayStation, "override applies to pad");
+        Pads.layoutOverride = -1;
+        EqI(Pads.ConfirmButton(), Btn.South, "confirm south");
+        Pads.swapConfirm = true;
+        EqI(Pads.ConfirmButton(), Btn.East, "confirm swapped");
+        EqI(Pads.BackButton(), Btn.South, "back swapped");
+        Pads.swapConfirm = false;
+        // UsingPad：键盘操作后切回键鼠提示
+        v.Press(0, Btn.North);
+        Pads.Update(Dt);
+        Ok(Pads.UsingPad(), "using pad after press");
+        Pads.NoteKeyboard();
+        Ok(!Pads.UsingPad(), "keyboard noted");
+    }
+
+    static void TestInputMap() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        InputMap map = new InputMap();
+        map.BindKey("jump", 32);
+        map.BindKey("right", 39);
+        PadActions pa = new PadActions(map, -1);
+        pa.Bind("jump", Btn.South).BindStick("right", Axis.LX, 1).Bind("right", Btn.Right);
+        EqI(pa.ButtonFor("jump"), Btn.South, "button for action");
+
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(!map.Down("jump"), "idle");
+        // 手柄按下
+        v.Press(0, Btn.South);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("jump") && map.Pressed("jump"), "pad triggers action");
+        // 键盘也按下，再松开手柄：动作保持按住，不出 Released
+        map.BeginFrame(); map.ProcessKey(32, true); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("jump") && !map.Pressed("jump"), "kb+pad no extra edge");
+        v.Release(0, Btn.South);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("jump") && !map.Released("jump"), "keyboard still holds (OR)");
+        map.BeginFrame(); map.ProcessKey(32, false); Pads.Update(Dt); pa.Update();
+        Ok(!map.Down("jump") && map.Released("jump"), "released when both up");
+        // 键盘按住时手柄按下再松开不应打断
+        map.BeginFrame(); map.ProcessKey(32, true); Pads.Update(Dt); pa.Update();
+        v.Press(0, Btn.South);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        v.Release(0, Btn.South);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("jump") && !map.Released("jump") && !map.Pressed("jump"), "pad tap during kb hold");
+        map.BeginFrame(); map.ProcessKey(32, false); Pads.Update(Dt); pa.Update();
+        // 摇杆模拟量
+        v.SetAxis(0, Axis.LX, 0.7);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("right") && map.Pressed("right"), "stick action");
+        Near(map.Value("right"), 0.625, "stick analog value");
+        v.SetAxis(0, Axis.LX, 0.5);   // 0.375 归一化 < 0.5 但 > 0.35 滞回
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(map.Down("right"), "stick action hysteresis");
+        v.SetAxis(0, Axis.LX, 0.0);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(!map.Down("right") && map.Released("right"), "stick release");
+        // 键盘按住 right 时 Value 保持 1.0
+        map.BeginFrame(); map.ProcessKey(39, true); Pads.Update(Dt); pa.Update();
+        v.SetAxis(0, Axis.LX, 0.6);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Near(map.Value("right"), 1.0, "keyboard keeps full value");
+        map.ProcessKey(39, false);
+        v.SetAxis(0, Axis.LX, 0.0);
+        // Unbind / ReleaseAll
+        v.Press(0, Btn.South);
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        pa.ReleaseAll();
+        Ok(!map.Down("jump"), "ReleaseAll");
+        pa.Unbind("jump");
+        map.BeginFrame(); Pads.Update(Dt); pa.Update();
+        Ok(!map.Down("jump"), "unbound action ignores pad");
+        // 预设 + 指定槽位
+        InputMap m2 = new InputMap();
+        PadActions p2 = new PadActions(m2, 1).BindStandard("up", "down", "left", "right", "ok", "cancel", "pause");
+        v.Connect(1, Layout.PlayStation, "ps");
+        v.Press(1, Btn.Start);
+        v.SetAxis(1, Axis.LY, -0.9);
+        m2.BeginFrame(); Pads.Update(Dt); p2.Update();
+        Ok(m2.Pressed("pause") && m2.Down("up") && !m2.Down("ok"), "standard preset on slot 1");
+        Ok(p2.VirtualKey(0) != pa.VirtualKey(0), "instances use distinct key ranges");
+    }
+
+    static void TestKeyBridge() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        KeyBridge kb = KeyBridge.Default();
+        kb.Map(Btn.West, 72);
+        Pads.Update(Dt);
+        EqI(kb.Collect(), 0, "no events idle");
+        v.Press(0, Btn.South);
+        Pads.Update(Dt);
+        EqI(kb.Collect(), 1, "one event");
+        EqI(kb.Kind(0), 4, "keydown kind");
+        EqI(kb.Code(0), 13, "enter");
+        Pads.Update(Dt);
+        EqI(kb.Collect(), 0, "held no repeat for non-arrow");
+        v.Release(0, Btn.South);
+        Pads.Update(Dt);
+        kb.Collect();
+        Ok(kb.Count() == 1 && kb.Kind(0) == 5 && kb.Code(0) == 13, "keyup");
+        // East 与 Start 都映射 Esc：引用计数
+        v.Press(0, Btn.East);
+        Pads.Update(Dt); kb.Collect();
+        EqI(kb.Count(), 1, "esc down once");
+        v.Press(0, Btn.Start);
+        Pads.Update(Dt); kb.Collect();
+        EqI(kb.Count(), 0, "second mapping no dup down");
+        v.Release(0, Btn.East);
+        Pads.Update(Dt); kb.Collect();
+        EqI(kb.Count(), 0, "still held by start");
+        v.Release(0, Btn.Start);
+        Pads.Update(Dt); kb.Collect();
+        Ok(kb.Count() == 1 && kb.Kind(0) == 5 && kb.Code(0) == 27, "esc up when both released");
+        // 摇杆 → 方向键 + 连发
+        v.SetAxis(0, Axis.LX, -0.9);
+        Pads.Update(Dt); kb.Collect();
+        Ok(kb.Count() == 1 && kb.Kind(0) == 4 && kb.Code(0) == 37, "stick left arrow");
+        int downs = 0;
+        for (int i = 0; i < 60; i++) { Pads.Update(Dt); kb.Collect(); for (int j = 0; j < kb.Count(); j++) { if (kb.Kind(j) == 4) { downs++; } } }
+        Ok(downs >= 7 && downs <= 9, "arrow repeat " + Convert.ToString(downs));
+        v.SetAxis(0, Axis.LX, 0.0);
+        Pads.Update(Dt); kb.Collect();
+        Ok(kb.Count() == 1 && kb.Kind(0) == 5 && kb.Code(0) == 37, "arrow up");
+        // ReleaseAll on disconnect
+        v.Press(0, Btn.West);
+        Pads.Update(Dt); kb.Collect();
+        EqI(kb.Code(0), 72, "custom map");
+        EqI(kb.ReleaseAll(), 1, "release all emits up");
+        Ok(kb.Kind(0) == 5 && kb.Code(0) == 72, "release all event");
+        EqI(kb.KeyFor(Btn.West), 72, "KeyFor");
+    }
+
+    // 模拟一屏 2×3 网格按钮 + 下方单个"返回"按钮。
+    static void Layout6(FocusNav nav, int[] ids) {
+        int k = 0;
+        for (int r = 0; r < 2; r++) {
+            for (int c = 0; c < 3; c++) {
+                ids[k] = nav.Item("b" + Convert.ToString(k), 100 + c * 200, 100 + r * 120, 160, 80);
+                k++;
+            }
+        }
+        ids[6] = nav.Item("back", 300, 400, 160, 60);
+    }
+
+    static int Frame(FocusNav nav, int[] ids) {
+        Pads.Update(Dt);
+        nav.Begin();
+        Layout6(nav, ids);
+        int act = -1;
+        for (int i = 0; i < 7; i++) { if (nav.Activated(ids[i])) { act = i; } }
+        nav.End();
+        return act;
+    }
+
+    static void TestFocusNav() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        FocusNav nav = new FocusNav();
+        int[] ids = new int[7];
+        Frame(nav, ids);
+        EqI(nav.focus, -1, "no focus initially");
+        EqI(nav.Count(), 0, "first frame has no previous layout");
+        Frame(nav, ids);
+        EqI(nav.Count(), 7, "layout registered");
+        // 第一次按方向：只亮出焦点
+        v.Press(0, Btn.Right);
+        Frame(nav, ids);
+        EqI(nav.focus, 0, "first press reveals focus");
+        Ok(nav.visible && nav.ShowFocus(0), "focus visible");
+        v.Release(0, Btn.Right);
+        Frame(nav, ids);
+        v.Press(0, Btn.Right);
+        Frame(nav, ids);
+        EqI(nav.focus, 1, "move right");
+        EqI(nav.Moved(), 3, "moved dir");
+        v.Release(0, Btn.Right); Frame(nav, ids);
+        v.Press(0, Btn.Down); Frame(nav, ids);
+        EqI(nav.focus, 4, "move down same column");
+        v.Release(0, Btn.Down); Frame(nav, ids);
+        v.Press(0, Btn.Down); Frame(nav, ids);
+        EqI(nav.focus, 6, "down to back button");
+        v.Release(0, Btn.Down); Frame(nav, ids);
+        v.Press(0, Btn.Down); Frame(nav, ids);
+        EqI(nav.focus, 6, "edge stays without wrap");
+        v.Release(0, Btn.Down); Frame(nav, ids);
+        nav.wrap = true;
+        v.Press(0, Btn.Down); Frame(nav, ids);
+        EqI(nav.focus, 1, "wrap to top of same column");
+        v.Release(0, Btn.Down); Frame(nav, ids);
+        nav.wrap = false;
+        // 确认
+        v.Press(0, Btn.South);
+        int act = Frame(nav, ids);
+        EqI(act, 1, "confirm activates focused");
+        v.Release(0, Btn.South);
+        EqI(Frame(nav, ids), -1, "no repeat activation");
+        // 返回
+        v.Press(0, Btn.East);
+        Pads.Update(Dt); nav.Begin(); Layout6(nav, ids);
+        Ok(nav.Back(), "back pressed");
+        nav.End();
+        v.Release(0, Btn.East); Frame(nav, ids);
+        // 鼠标移动：隐藏焦点框，焦点跟随悬停
+        nav.Mouse(10, 10);
+        nav.Mouse(320, 430);
+        Ok(!nav.visible, "mouse hides focus");
+        EqI(nav.focus, 6, "focus follows hover");
+        // 隐藏状态下确认不激活（先亮出）
+        v.Press(0, Btn.South);
+        EqI(Frame(nav, ids), -1, "confirm while hidden only reveals");
+        Ok(nav.visible, "revealed");
+        v.Release(0, Btn.South); Frame(nav, ids);
+        // 键盘喂入
+        nav.FeedKey(38);
+        Frame(nav, ids);
+        EqI(nav.focus, 4, "keyboard up from back");
+        nav.FeedKey(13);
+        EqI(Frame(nav, ids), 4, "keyboard confirm");
+        // 稳定键：列表前面插入元素后焦点仍在同一控件
+        Pads.Update(Dt); nav.Begin();
+        nav.Item("new", 0, 0, 50, 50);
+        Layout6(nav, ids);
+        nav.End();
+        Pads.Update(Dt); nav.Begin();
+        int extra = nav.Item("new", 0, 0, 50, 50);
+        Layout6(nav, ids);
+        Ok(nav.Focused(ids[4]) && !nav.Focused(extra), "stable key keeps focus " + Convert.ToString(nav.focus));
+        nav.End();
+        nav.Reset();
+        EqI(nav.focus, -1, "reset");
+        // 摇杆连发移动
+        Frame(nav, ids);
+        nav.SetFocus(0);
+        nav.visible = true;
+        v.SetAxis(0, Axis.LX, 1.0);
+        int moves = 0;
+        for (int i = 0; i < 40; i++) { Frame(nav, ids); if (nav.Moved() == 3) { moves++; } }
+        EqI(nav.focus, 2, "stick repeat reaches end of row");
+        Ok(moves >= 2, "stick repeat moves");
+        v.SetAxis(0, Axis.LX, 0.0);
+        // 换确认键
+        Pads.swapConfirm = true;
+        v.Press(0, Btn.East);
+        EqI(Frame(nav, ids), 2, "swapped confirm uses East");
+        Pads.swapConfirm = false;
+    }
+
+    public static void Main() {
+        TestEdges();
+        TestDeadzone();
+        TestHotplugMulti();
+        TestNavRepeat();
+        TestRumble();
+        TestLayoutGlyph();
+        TestInputMap();
+        TestKeyBridge();
+        TestFocusNav();
+        Pads.Shutdown();
+        if (failures == 0) {
+            Console.WriteLine("pad_test OK (" + Convert.ToString(checks) + " checks)");
+        } else {
+            Console.WriteLine("pad_test FAILED " + Convert.ToString(failures) + "/" + Convert.ToString(checks));
+            Environment.Exit(1);
+        }
+    }
+}

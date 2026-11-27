@@ -1,0 +1,105 @@
+using System;
+using System.Collections.Generic;
+using Game.Foundation.Gui;
+
+namespace Pad;
+
+// 给"直接吃键码"的现有游戏用：把手柄按钮翻译成 IGuiHostLoop.Event 的键盘事件
+// （kind 4 = 按下，5 = 抬起，键码是 Gui/VK 键码空间）。游戏代码一行不改就能被手柄操作。
+//
+//   KeyBridge kb = KeyBridge.Default();               // 十字键/左摇杆→方向键，南→回车，东→Esc，Start→Esc
+//   kb.Map(Btn.West, 72);                              // 西键 → H
+//   Update 里：Pads.Update(sec); kb.Pump(host, this);  // 逐个回调 this.Event(host, kind, code)
+//
+// 同一键码被多个按钮映射时按引用计数，只在 0→1 发按下、1→0 发抬起。
+// 方向键支持连发（模拟系统键盘自动重复），连发只再发 kind 4。
+public class KeyBridge {
+    public int slot = -1;              // -1 = 任意手柄
+    public bool repeatArrows = true;
+    public bool stickAsArrows = true;  // 左摇杆也触发方向键
+    int[] map;                         // 按钮 → 键码（0 = 不映射）
+    int[] held;                        // 按钮当前是否按住（按桥接自己的视角）
+    Dictionary<int, int> refs;
+    List<int> qKind;
+    List<int> qCode;
+
+    public KeyBridge() {
+        this.map = new int[Btn.Count];
+        this.held = new int[Btn.Count];
+        this.refs = new Dictionary<int, int>();
+        this.qKind = new List<int>();
+        this.qCode = new List<int>();
+    }
+
+    public static KeyBridge Default() {
+        KeyBridge k = new KeyBridge();
+        k.Map(Btn.Up, 38).Map(Btn.Down, 40).Map(Btn.Left, 37).Map(Btn.Right, 39);
+        k.Map(Pads.ConfirmButton(), 13).Map(Pads.BackButton(), 27).Map(Btn.Start, 27);
+        return k;
+    }
+
+    public KeyBridge Map(int button, int keycode) {
+        if (button >= 0 && button < Btn.Count) { this.map[button] = keycode; }
+        return this;
+    }
+    public KeyBridge Unmap(int button) { return this.Map(button, 0); }
+    public int KeyFor(int button) { return button >= 0 && button < Btn.Count ? this.map[button] : 0; }
+
+    // 计算本帧要发的事件（Pads.Update 之后调用）。返回事件数，可用 Kind(i)/Code(i) 读取。
+    public int Collect() {
+        this.qKind.Clear();
+        this.qCode.Clear();
+        Gamepad g = this.slot < 0 ? Pads.Any() : Pads.Get(this.slot);
+        for (int b = 0; b < Btn.Count; b++) {
+            int code = this.map[b];
+            if (code == 0) { continue; }
+            bool isDir = b >= Btn.Up && b <= Btn.Right;
+            bool down = isDir && this.stickAsArrows ? g.NavDown(b) : g.Down(b);
+            if (down && this.held[b] == 0) {
+                this.held[b] = 1;
+                if (this.Ref(code, 1) == 1) { this.Emit(4, code); }
+            } else if (!down && this.held[b] == 1) {
+                this.held[b] = 0;
+                if (this.Ref(code, -1) == 0) { this.Emit(5, code); }
+            } else if (down && isDir && this.repeatArrows && this.stickAsArrows && g.NavRepeat(b)) {
+                this.Emit(4, code);
+            }
+        }
+        return this.qKind.Count;
+    }
+
+    public int Count() { return this.qKind.Count; }
+    public int Kind(int i) { return this.qKind[i]; }
+    public int Code(int i) { return this.qCode[i]; }
+
+    // Collect 并逐个转发给游戏循环的 Event。
+    public void Pump(GuiHost host, IGuiHostLoop loop) {
+        int n = this.Collect();
+        for (int i = 0; i < n; i++) { loop.Event(host, this.qKind[i], this.qCode[i]); }
+    }
+
+    // 失焦 / 手柄断开时：对仍按住的键补发抬起，返回补发数（之后用 Kind/Code 读或直接 Pump）。
+    public int ReleaseAll() {
+        this.qKind.Clear();
+        this.qCode.Clear();
+        for (int b = 0; b < Btn.Count; b++) {
+            if (this.held[b] == 1) {
+                this.held[b] = 0;
+                int code = this.map[b];
+                if (code != 0 && this.Ref(code, -1) == 0) { this.Emit(5, code); }
+            }
+        }
+        return this.qKind.Count;
+    }
+
+    int Ref(int code, int d) {
+        int v = 0;
+        if (this.refs.ContainsKey(code)) { v = this.refs[code]; }
+        v = v + d;
+        if (v < 0) { v = 0; }
+        this.refs[code] = v;
+        return v;
+    }
+
+    void Emit(int kind, int code) { this.qKind.Add(kind); this.qCode.Add(code); }
+}

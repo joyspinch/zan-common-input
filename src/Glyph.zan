@@ -1,0 +1,83 @@
+using System;
+
+namespace Pad;
+
+// 按钮提示文字 / 配色（按布局区分）。游戏可以直接画成"圆底 + 字"，
+// 或用 Key(layout, btn) 作为自带图标图集的查表键（如 "ps_south"）。
+public class Glyph {
+    // 短标签：画在按钮图标里的字。
+    public static string Label(int layout, int b) {
+        if (layout == Layout.PlayStation) {
+            string[] p = new string[] { "×", "○", "□", "△", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "↑", "↓", "←", "→", "PS" };
+            return Glyph.Pick(p, b);
+        }
+        if (layout == Layout.Switch) {
+            string[] s = new string[] { "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→", "Home" };
+            return Glyph.Pick(s, b);
+        }
+        if (layout == Layout.SteamDeck) {
+            string[] d = new string[] { "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "View", "Menu", "L3", "R3", "↑", "↓", "←", "→", "Steam" };
+            return Glyph.Pick(d, b);
+        }
+        string[] x = new string[] { "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←", "→", "Xbox" };
+        return Glyph.Pick(x, b);
+    }
+
+    // 只用 ASCII 的标签（位图字库缺 × ○ □ △ 时用）。
+    public static string Ascii(int layout, int b) {
+        if (layout == Layout.PlayStation) {
+            string[] p = new string[] { "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "Up", "Down", "Left", "Right", "PS" };
+            return Glyph.Pick(p, b);
+        }
+        string l = Glyph.Label(layout, b);
+        if (b == Btn.Up) { return "Up"; }
+        if (b == Btn.Down) { return "Down"; }
+        if (b == Btn.Left) { return "Left"; }
+        if (b == Btn.Right) { return "Right"; }
+        if (layout == Layout.Switch && b == Btn.Back) { return "-"; }
+        return l;
+    }
+
+    // 图标图集查表键：前缀 xb_/ps_/ns_/sd_ + 按钮名小写，例如 "ps_south"、"xb_lt"。
+    public static string Key(int layout, int b) {
+        string pre = "xb_";
+        if (layout == Layout.PlayStation) { pre = "ps_"; }
+        else if (layout == Layout.Switch) { pre = "ns_"; }
+        else if (layout == Layout.SteamDeck) { pre = "sd_"; }
+        return pre + Btn.Name(b).ToLower();
+    }
+
+    // 图标底色（ARGB）。Xbox 与 PS 用各自官方配色，Switch / Deck 用中性灰。
+    public static int Color(int layout, int b) {
+        if (layout == Layout.PlayStation) {
+            if (b == Btn.South) { return unchecked((int)0xFF6E8FD8); }
+            if (b == Btn.East) { return unchecked((int)0xFFE0606A); }
+            if (b == Btn.West) { return unchecked((int)0xFFD58CC8); }
+            if (b == Btn.North) { return unchecked((int)0xFF3FBFA0); }
+            return unchecked((int)0xFF3A3F4A);
+        }
+        if (layout == Layout.Xbox || layout == Layout.Generic) {
+            if (b == Btn.South) { return unchecked((int)0xFF5DB33C); }
+            if (b == Btn.East) { return unchecked((int)0xFFD8403A); }
+            if (b == Btn.West) { return unchecked((int)0xFF3C7FD8); }
+            if (b == Btn.North) { return unchecked((int)0xFFE8B42A); }
+            return unchecked((int)0xFF3A3F4A);
+        }
+        return unchecked((int)0xFF4A4A52);
+    }
+
+    // PS 的 ×○□△ 用彩色符号画在深色底上更贴近原版；其余布局字是白色。
+    public static int TextColor(int layout, int b) {
+        return unchecked((int)0xFFFFFFFF);
+    }
+
+    // "确认""返回"提示的完整文字，例如 "A 确认" / "× 确认"。
+    public static string Hint(int layout, int b, string text) {
+        return Glyph.Label(layout, b) + " " + text;
+    }
+
+    static string Pick(string[] t, int b) {
+        if (b < 0 || b >= t.Length) { return "?"; }
+        return t[b];
+    }
+}

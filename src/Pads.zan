@@ -1,0 +1,173 @@
+using System;
+using System.Collections.Generic;
+
+namespace Pad;
+
+// 手柄总入口（静态）。用法：
+//   Start:  Pads.Init();
+//   Update: Pads.Update(dtSeconds);  然后读 Pads.Any() / Pads.Get(i)
+//   Stop:   Pads.Shutdown();
+public class Pads {
+    public const int Max = 4;
+
+    static IPadBackend backend;
+    static PadState[] states;
+    static Gamepad[] pads;
+    static Gamepad any;
+    static double[] rumbleLeft;
+    static bool[] rumbleOn;
+    static int lastActive = -1;
+    static bool lastWasPad;
+    static bool ready;
+
+    // 布局覆盖：>=0 时所有手柄的提示图标都按此布局（例如 Steam Input 告知真实手柄类型、玩家在设置里手选）。
+    public static int layoutOverride = -1;
+    // 确认/返回对调（日式习惯：东=确认）。只影响 ConfirmButton/BackButton 与 FocusNav。
+    public static bool swapConfirm = false;
+    // 全局震动开关（设置菜单用）与强度倍率。
+    public static bool rumbleEnabled = true;
+    public static double rumbleScale = 1.0;
+
+    // 按当前平台自动选后端：macOS GameController / Windows XInput / Linux evdev。
+    // 环境变量 PAD_BACKEND=none|virtual|mac|xinput|evdev 可强制。
+    public static bool Init() {
+        string force = Environment.GetEnvironmentVariable("PAD_BACKEND");
+        if (force == null) { force = ""; }
+        IPadBackend b = null;
+        if (force == "none") { b = new NullBackend(); }
+        else if (force == "virtual") { b = new VirtualBackend(); }
+        else if (force == "mac") { b = new MacBackend(); }
+        else if (force == "xinput") { b = new XInputBackend(); }
+        else if (force == "evdev") { b = new EvdevBackend(); }
+        else if (OperatingSystem.IsMacOS()) { b = new MacBackend(); }
+        else if (OperatingSystem.IsWindows()) { b = new XInputBackend(); }
+        else if (OperatingSystem.IsLinux()) { b = new EvdevBackend(); }
+        else { b = new NullBackend(); }
+        return Pads.Init(b);
+    }
+
+    // 注入指定后端（测试用 VirtualBackend）。后端 Init 失败则退回 NullBackend 并返回 false。
+    public static bool Init(IPadBackend b) {
+        if (Pads.ready) { Pads.Shutdown(); }
+        Pads.states = new PadState[Pads.Max];
+        Pads.pads = new Gamepad[Pads.Max];
+        for (int i = 0; i < Pads.Max; i++) { Pads.states[i] = new PadState(); Pads.pads[i] = new Gamepad(i); }
+        Pads.any = new Gamepad(-1);
+        Pads.rumbleLeft = new double[Pads.Max];
+        Pads.rumbleOn = new bool[Pads.Max];
+        Pads.lastActive = -1;
+        Pads.lastWasPad = false;
+        bool ok = b != null && b.Init();
+        Pads.backend = ok ? b : new NullBackend();
+        if (!ok) { Pads.backend.Init(); }
+        Pads.ready = true;
+        return ok;
+    }
+
+    public static string BackendName() { return Pads.ready ? Pads.backend.Name() : "uninit"; }
+    public static IPadBackend Backend() { return Pads.backend; }
+
+    // 每帧调用一次（在读手柄之前）。dt 秒，用于导航连发与震动计时。
+    public static void Update(double dt) {
+        if (!Pads.ready) { Pads.Init(); }
+        for (int i = 0; i < Pads.Max; i++) { Pads.states[i].connected = false; }
+        Pads.backend.Poll(Pads.states);
+        for (int i = 0; i < Pads.Max; i++) {
+            Gamepad g = Pads.pads[i];
+            g.Apply(Pads.states[i], dt);
+            if (Pads.layoutOverride >= 0) { g.SetLayout(Pads.layoutOverride); }
+            if (g.connected && g.AnyActivity()) { Pads.lastActive = i; Pads.lastWasPad = true; }
+            if (g.JustDisconnected()) {
+                Pads.rumbleOn[i] = false;
+                if (Pads.lastActive == i) { Pads.lastActive = -1; }
+            }
+            if (Pads.rumbleOn[i]) {
+                Pads.rumbleLeft[i] = Pads.rumbleLeft[i] - dt;
+                if (Pads.rumbleLeft[i] <= 0) { Pads.rumbleOn[i] = false; Pads.backend.Rumble(i, 0, 0); }
+            }
+        }
+        Pads.any.MergeFrom(Pads.pads, dt);
+        if (Pads.lastActive >= 0 && Pads.pads[Pads.lastActive].connected) {
+            Pads.any.SetLayout(Pads.pads[Pads.lastActive].layout);
+        }
+        if (Pads.layoutOverride >= 0) { Pads.any.SetLayout(Pads.layoutOverride); }
+    }
+
+    public static Gamepad Get(int i) {
+        if (!Pads.ready) { Pads.Init(); }
+        if (i < 0 || i >= Pads.Max) { return Pads.any; }
+        return Pads.pads[i];
+    }
+
+    // 所有已连接手柄合并成一个（单人游戏直接用这个）。
+    public static Gamepad Any() {
+        if (!Pads.ready) { Pads.Init(); }
+        return Pads.any;
+    }
+
+    public static int Count() {
+        if (!Pads.ready) { return 0; }
+        int n = 0;
+        for (int i = 0; i < Pads.Max; i++) { if (Pads.pads[i].connected) { n++; } }
+        return n;
+    }
+
+    // 第一个已连接手柄的槽位；没有返回 -1。
+    public static int First() {
+        if (!Pads.ready) { return -1; }
+        for (int i = 0; i < Pads.Max; i++) { if (Pads.pads[i].connected) { return i; } }
+        return -1;
+    }
+
+    // 最近有操作的手柄槽位；-1 = 没有。
+    public static int LastActive() { return Pads.lastActive; }
+
+    // 提示图标该显示手柄还是键鼠：游戏在收到键盘/鼠标事件时调用 NoteKeyboard()。
+    public static void NoteKeyboard() { Pads.lastWasPad = false; }
+    public static bool UsingPad() { return Pads.lastWasPad && Pads.Count() > 0; }
+
+    // 当前用于提示图标的布局。
+    public static int ActiveLayout() {
+        if (Pads.layoutOverride >= 0) { return Pads.layoutOverride; }
+        if (!Pads.ready) { return Layout.Xbox; }
+        return Pads.any.layout;
+    }
+
+    public static int ConfirmButton() { return Pads.swapConfirm ? Btn.East : Btn.South; }
+    public static int BackButton() { return Pads.swapConfirm ? Btn.South : Btn.East; }
+
+    // 震动：slot<0 = 所有手柄。low 低频大马达、high 高频小马达（0..1），持续 seconds 秒后自动停。
+    // 返回是否有后端接受（macOS 后端暂不支持震动，返回 false）。
+    public static bool Rumble(int slot, double low, double high, double seconds) {
+        if (!Pads.ready || !Pads.rumbleEnabled) { return false; }
+        bool ok = false;
+        for (int i = 0; i < Pads.Max; i++) {
+            if (slot >= 0 && i != slot) { continue; }
+            if (!Pads.pads[i].connected) { continue; }
+            double l = Pads.Clamp01(low * Pads.rumbleScale);
+            double h = Pads.Clamp01(high * Pads.rumbleScale);
+            if (Pads.backend.Rumble(i, l, h)) {
+                ok = true;
+                Pads.rumbleOn[i] = l > 0 || h > 0;
+                Pads.rumbleLeft[i] = seconds;
+            }
+        }
+        return ok;
+    }
+
+    public static void StopRumble() {
+        if (!Pads.ready) { return; }
+        for (int i = 0; i < Pads.Max; i++) {
+            if (Pads.rumbleOn[i]) { Pads.backend.Rumble(i, 0, 0); Pads.rumbleOn[i] = false; }
+        }
+    }
+
+    public static void Shutdown() {
+        if (!Pads.ready) { return; }
+        Pads.StopRumble();
+        Pads.backend.Shutdown();
+        Pads.ready = false;
+    }
+
+    static double Clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+}

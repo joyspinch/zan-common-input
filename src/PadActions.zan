@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using Game.Foundation;
+
+namespace Pad;
+
+// 把手柄按钮 / 摇杆方向接到 Game.Foundation.InputMap 的语义动作上。
+// 做法：每个手柄绑定在 InputMap 里占一个"虚拟键码"（PadActions.KeyBase 以上），
+// 手柄按钮变化时走 map.ProcessKey —— 这样键盘和手柄对同一动作是 OR 关系，
+// 按住键盘再松开手柄不会把动作误判成抬起，也不会多出 Pressed 边沿。
+//
+//   InputMap map = new InputMap();
+//   map.BindKey("jump", 32);
+//   PadActions pa = new PadActions(map, -1);         // -1 = 任意手柄
+//   pa.Bind("jump", Btn.South).BindStick("left", Axis.LX, -1).BindStick("right", Axis.LX, 1);
+//   每帧：map.BeginFrame(); …键盘事件 map.ProcessKey…; Pads.Update(dt); pa.Update();
+//   读：map.Pressed("jump")、map.Value("right")（摇杆模拟量 0..1）
+public class PadActions {
+    // 远高于 Gui 键码空间（VK 0..255 / 鼠标）的虚拟键码基址；每个 PadActions 实例占 1024 个。
+    public const int KeyBase = 0x50000000;
+    static int nextBase = 0;
+
+    InputMap map;
+    int slot;
+    int baseCode;
+    List<string> actions;
+    List<int> kinds;      // 0 按钮  1 轴方向
+    List<int> codes;      // 按钮号或轴号
+    List<int> signs;      // 轴方向 -1/+1
+    List<double> thresholds;
+    List<bool> states;
+
+    // slot：手柄槽位，-1 表示所有手柄合并（Pads.Any()）。
+    public PadActions(InputMap map, int slot) {
+        this.map = map;
+        this.slot = slot;
+        this.baseCode = PadActions.KeyBase + PadActions.nextBase * 1024;
+        PadActions.nextBase = PadActions.nextBase + 1;
+        this.actions = new List<string>();
+        this.kinds = new List<int>();
+        this.codes = new List<int>();
+        this.signs = new List<int>();
+        this.thresholds = new List<double>();
+        this.states = new List<bool>();
+    }
+
+    // 按钮 → 动作。
+    public PadActions Bind(string action, int button) {
+        return this.Add(action, 0, button, 1, 0.5);
+    }
+
+    // 摇杆/扳机方向 → 动作（越过阈值视为按下；Value 给模拟量）。
+    // 例：BindStick("left", Axis.LX, -1)、BindStick("accel", Axis.RT, 1)。
+    public PadActions BindStick(string action, int axis, int sign) {
+        return this.Add(action, 1, axis, sign < 0 ? -1 : 1, 0.5);
+    }
+    public PadActions BindStick(string action, int axis, int sign, double threshold) {
+        return this.Add(action, 1, axis, sign < 0 ? -1 : 1, threshold);
+    }
+
+    // 常用预设：十字键 + 左摇杆 → up/down/left/right，南键 confirm，东键 back，Start pause。
+    // 动作名可与键盘绑定共用（如键盘 37..40 也绑到 left/up/right/down）。
+    public PadActions BindStandard(string up, string down, string left, string right, string confirm, string back, string pause) {
+        if (up != null) { this.Bind(up, Btn.Up).BindStick(up, Axis.LY, -1); }
+        if (down != null) { this.Bind(down, Btn.Down).BindStick(down, Axis.LY, 1); }
+        if (left != null) { this.Bind(left, Btn.Left).BindStick(left, Axis.LX, -1); }
+        if (right != null) { this.Bind(right, Btn.Right).BindStick(right, Axis.LX, 1); }
+        if (confirm != null) { this.Bind(confirm, Pads.ConfirmButton()); }
+        if (back != null) { this.Bind(back, Pads.BackButton()); }
+        if (pause != null) { this.Bind(pause, Btn.Start); }
+        return this;
+    }
+
+    // 解除某动作的全部手柄绑定（重绑定界面用）。
+    public void Unbind(string action) {
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.actions[i] == action && this.states[i]) {
+                this.states[i] = false;
+                this.map.ProcessKey(this.baseCode + i, false);
+            }
+        }
+        // 留着空位（虚拟键码按下标分配，不能挪位）；改名成空串让它失效
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.actions[i] == action) { this.actions[i] = ""; }
+        }
+    }
+
+    // 每帧在 Pads.Update 之后调用。
+    public void Update() {
+        Gamepad g = this.slot < 0 ? Pads.Any() : Pads.Get(this.slot);
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.actions[i] == "") { continue; }
+            bool down = false;
+            if (this.kinds[i] == 0) {
+                down = g.Down(this.codes[i]);
+            } else {
+                double v = g.Axis(this.codes[i]) * this.signs[i];
+                // 滞回：已按下时阈值降到 70%
+                double th = this.states[i] ? this.thresholds[i] * 0.7 : this.thresholds[i];
+                down = v >= th;
+            }
+            if (down != this.states[i]) {
+                this.states[i] = down;
+                this.map.ProcessKey(this.baseCode + i, down);
+            }
+        }
+        // 模拟量：动作按住且绑了轴时，把 Value 换成摇杆量（键盘按住时保持 1.0）。
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.kinds[i] != 1 || !this.states[i]) { continue; }
+            string a = this.actions[i];
+            double v = Math.Abs(g.Axis(this.codes[i]));
+            if (!this.KeyboardHolds(a) && this.map.Down(a)) {
+                this.map.SetAction(a, true, v);
+            }
+        }
+    }
+
+    // 窗口失焦 / 暂停时调用：释放本实例按住的全部虚拟键。
+    public void ReleaseAll() {
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.states[i]) { this.states[i] = false; this.map.ProcessKey(this.baseCode + i, false); }
+        }
+    }
+
+    // 某动作绑定的第一个手柄按钮（给提示图标用）；没有返回 -1。
+    public int ButtonFor(string action) {
+        for (int i = 0; i < this.actions.Count; i++) {
+            if (this.actions[i] == action && this.kinds[i] == 0) { return this.codes[i]; }
+        }
+        return -1;
+    }
+
+    public int VirtualKey(int index) { return this.baseCode + index; }
+
+    PadActions Add(string action, int kind, int code, int sign, double th) {
+        int idx = this.actions.Count;
+        this.actions.Add(action);
+        this.kinds.Add(kind);
+        this.codes.Add(code);
+        this.signs.Add(sign);
+        this.thresholds.Add(th);
+        this.states.Add(false);
+        this.map.BindKey(action, this.baseCode + idx);
+        return this;
+    }
+
+    bool KeyboardHolds(string action) {
+        List<InputBinding> bs = this.map.bindings;
+        for (int i = 0; i < bs.Count; i++) {
+            InputBinding b = bs[i];
+            if (b.Action() == action && b.Down() && b.KeyCode() < PadActions.KeyBase) { return true; }
+        }
+        return false;
+    }
+}
