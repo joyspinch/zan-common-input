@@ -559,7 +559,10 @@ public class PadTest {
         nav2.SetFocus(2);
         Ok(nav2.Focused(2), "pending: Focused immediately");
         nav2.End();
-        Frame(nav2, ids);   // Begin 用的是空布局
+        nav2.visible = true;
+        v.Press(0, Btn.South);
+        EqI(Frame(nav2, ids), -1, "pending: no activation on first frame of new screen");   // Begin 用的是空布局
+        v.Release(0, Btn.South);
         Ok(nav2.Focused(ids[2]), "pending: focus survives empty layout frame, got " + Convert.ToString(nav2.focus));
         Frame(nav2, ids);
         Ok(nav2.Focused(ids[2]), "pending: focus kept next frame, got " + Convert.ToString(nav2.focus));

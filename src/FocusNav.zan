@@ -26,6 +26,7 @@ public class FocusNav {
     List<double> px; List<double> py; List<double> pw; List<double> ph;
     List<string> pkeys;
     string focusKey;
+    int pendingFocus = -1;                // Reset 后（布局为空时）SetFocus 的目标，等布局出现再落地
     int moveDir = -1;                     // 本帧移动方向：0 上 1 下 2 左 3 右
     bool confirm;
     bool back;
@@ -86,7 +87,14 @@ public class FocusNav {
         if (this.focusKey != null) {
             for (int i = 0; i < n; i++) { if (this.pkeys[i] == this.focusKey) { this.focus = i; break; } }
         }
-        if (this.focus >= n) { this.focus = n - 1; }
+        if (this.pendingFocus >= 0) {
+            if (n > 0) {
+                this.focus = this.pendingFocus < n ? this.pendingFocus : n - 1;
+                this.pendingFocus = -1;
+            } else {
+                this.focus = this.pendingFocus;   // 布局还没登记：保持待定，不夹成 -1
+            }
+        } else if (this.focus >= n) { this.focus = n - 1; }
 
         bool up = this.kUp; bool down = this.kDown; bool left = this.kLeft; bool right = this.kRight;
         bool ok = this.kConfirm; bool bk = this.kBack;
@@ -113,7 +121,7 @@ public class FocusNav {
                 this.focus = 0;           // 第一次按方向键：只亮出焦点，不移动
             } else if (this.moveDir >= 0 && n > 0) {
                 if (!wasHidden) { this.focus = this.Step(this.focus, this.moveDir); }
-            } else if (ok && this.focus >= 0 && !wasHidden) {
+            } else if (ok && this.focus >= 0 && !wasHidden && n > 0) {   // 没有布局（换屏首帧）不触发
                 this.confirm = true;
             }
             if (ok && wasHidden && this.focus >= 0) { this.confirm = false; }
@@ -137,14 +145,19 @@ public class FocusNav {
     public bool Back() { return this.back; }
     // 本帧焦点移动方向：-1 没动，0 上 1 下 2 左 3 右（用于播放音效）。
     public int Moved() { return this.moveDir; }
-    public void SetFocus(int id) { this.focus = id; this.focusKey = null; }
-    public void SetFocusKey(string key) { this.focusKey = key; }
+    // 立即生效；若当前没有可用布局（刚 Reset / 首帧），记为待定，下一帧布局出现后落地（越界夹到末尾）。
+    public void SetFocus(int id) {
+        this.focus = id;
+        this.focusKey = null;
+        this.pendingFocus = this.px.Count == 0 && id >= 0 ? id : -1;
+    }
+    public void SetFocusKey(string key) { this.focusKey = key; this.pendingFocus = -1; }
     // 换界面时调用：清空焦点，不保留上一屏的布局。
     // 同时作废本帧已读到的确认 / 返回 / 移动：同一帧里换屏后，新屏控件不会被这次按键连锁激活。
     public void Reset() {
         this.confirm = false; this.back = false; this.moveDir = -1;
         this.kUp = false; this.kDown = false; this.kLeft = false; this.kRight = false; this.kConfirm = false; this.kBack = false;
-        this.focus = -1; this.focusKey = null; this.px.Clear(); this.py.Clear(); this.pw.Clear(); this.ph.Clear(); this.pkeys.Clear();
+        this.focus = -1; this.focusKey = null; this.pendingFocus = -1; this.px.Clear(); this.py.Clear(); this.pw.Clear(); this.ph.Clear(); this.pkeys.Clear();
         this.rx.Clear(); this.ry.Clear(); this.rw.Clear(); this.rh.Clear(); this.keys.Clear();
     }
     public void End() { }
