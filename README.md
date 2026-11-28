@@ -9,7 +9,7 @@ Windows / Linux 用 `Interop.Load` + `Interop.Symbol` 运行期加载 XInput / l
 common/input/
   src/        核心库（游戏 build 传这个目录）。不依赖 Gui 包，可单独交叉编译
   kit/        common/kit 的可插适配：KitFocus（焦点按钮/焦点框/提示条）。只有用 Kit 的游戏才传
-  tests/      run.sh 无头测试（180 项）；cross.sh 交叉编译检查
+  tests/      run.sh 无头测试（196 项）；cross.sh 交叉编译检查
   tools/      probe.sh 实机探针 + 焦点格演示窗口
 ```
 
@@ -100,6 +100,12 @@ int n = kb.Collect(); for (int i = 0; i < n; i++) { this.Event(host, kb.Kind(i),
 用上一帧的布局导航（即时模式通常做法）；鼠标一动就隐藏焦点框、焦点跟随悬停；第一次按方向/确认只亮出焦点不触发。
 控件可带稳定键（`nav.Item("play", …)`），列表增删后焦点不跳。
 
+**换屏**：调 `nav.Reset()`（或 `KitFocus.Reset()`）。自本版本（2026-11-27 修复）起：
+- `Reset()` 会作废本帧已读到的确认 / 返回 / 移动，同一帧换屏后新屏控件不会被同一次按键连锁激活；
+- `Reset()` 后立刻 `SetFocus(i)` / `SetFocusKey(k)` 有效：焦点记为待定，新屏布局登记出来后落地（越界夹到最后一个）；换屏首帧（还没有布局）按确认不会触发。
+
+> 用过旧版的游戏可以删掉绕行：survivors 的 `Game.navFrozen`（冻结一帧）和"等登记一帧再 SetFocus"都不再需要。保留也不会出错（行为兼容，有回归测试）。
+
 用 `common/kit` 的游戏直接用 `kit/KitFocus.zan`（只读调用 `Kit.Ui`，不改 Kit）：
 
 ```zan
@@ -146,7 +152,7 @@ KitFocus.End();
 ## 测试
 
 ```bash
-./tests/run.sh          # 无头：VirtualBackend 注入，180 项（边沿/死区/扳机/热插拔/多手柄合并/连发/震动/布局图标/InputMap/KeyBridge/FocusNav/后端纯函数/各平台 Init 安全失败）
+./tests/run.sh          # 无头：VirtualBackend 注入，196 项（边沿/死区/扳机/热插拔/多手柄合并/连发/震动/布局图标/InputMap/KeyBridge/FocusNav（含换屏回归）/后端纯函数/各平台 Init 安全失败）
 ./tests/cross.sh        # 交叉编译 win-x64 / linux-x64 / linux-arm64 / macos-x64
 ./tools/probe.sh        # 实机：开窗显示每个槽位的按钮与轴，按键打印到 stdout，North 键测震动；PAD_PROBE_SEC=秒数 自动退出
 ```
