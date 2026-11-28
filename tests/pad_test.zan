@@ -519,6 +519,78 @@ public class PadTest {
         }
     }
 
+    // 回归：survivors 接入时发现的两个换屏问题（survivors/DESIGN.md 第 14 节）。
+    static void TestFocusScreenSwitch() {
+        VirtualBackend v = Fresh();
+        v.Connect(0, Layout.Xbox, "x");
+        FocusNav nav = new FocusNav();
+        int[] ids = new int[7];
+        Frame(nav, ids); Frame(nav, ids);
+        nav.SetFocus(1); nav.visible = true;
+        Frame(nav, ids);
+        // 1) 同一帧内确认 → Reset 换屏 → 新屏 SetFocus(0) 并登记：不得连锁激活
+        v.Press(0, Btn.South);
+        Pads.Update(Dt); nav.Begin();
+        Layout6(nav, ids);
+        Ok(nav.Activated(ids[1]), "switch: old screen activated");
+        nav.Reset();
+        nav.SetFocus(0);
+        int n0 = nav.Item("new0", 0, 0, 100, 40);
+        nav.Item("new1", 0, 60, 100, 40);
+        Ok(!nav.Activated(n0), "switch: reset clears confirm (no chain activation)");
+        Ok(!nav.Back(), "switch: reset clears back");
+        EqI(nav.Moved(), -1, "switch: reset clears move");
+        nav.End();
+        v.Release(0, Btn.South);
+        // 同帧按返回再 Reset
+        v.Press(0, Btn.East);
+        Pads.Update(Dt); nav.Begin();
+        Ok(nav.Back(), "switch: back seen before reset");
+        nav.Reset();
+        Ok(!nav.Back(), "switch: back cleared by reset");
+        nav.End();
+        v.Release(0, Btn.East);
+
+        // 2) Reset 后立刻 SetFocus：本帧没登记任何控件，下一帧起焦点应落在指定控件上
+        FocusNav nav2 = new FocusNav();
+        Frame(nav2, ids); Frame(nav2, ids);
+        Pads.Update(Dt); nav2.Begin(); Layout6(nav2, ids);
+        nav2.Reset();
+        nav2.SetFocus(2);
+        Ok(nav2.Focused(2), "pending: Focused immediately");
+        nav2.End();
+        Frame(nav2, ids);   // Begin 用的是空布局
+        Ok(nav2.Focused(ids[2]), "pending: focus survives empty layout frame, got " + Convert.ToString(nav2.focus));
+        Frame(nav2, ids);
+        Ok(nav2.Focused(ids[2]), "pending: focus kept next frame, got " + Convert.ToString(nav2.focus));
+        // 确认作用到这个控件
+        nav2.visible = true;
+        v.Press(0, Btn.South);
+        EqI(Frame(nav2, ids), 2, "pending: confirm activates pending-focused item");
+        v.Release(0, Btn.South); Frame(nav2, ids);
+        // 越界的待定焦点在布局出现后夹到末尾
+        Pads.Update(Dt); nav2.Begin(); Layout6(nav2, ids);
+        nav2.Reset(); nav2.SetFocus(99); nav2.End();
+        Frame(nav2, ids); Frame(nav2, ids);
+        EqI(nav2.focus, 6, "pending: out-of-range clamps to last");
+        // 旧绕行写法（等登记一帧再 SetFocus）照常工作
+        Pads.Update(Dt); nav2.Begin(); Layout6(nav2, ids);
+        nav2.Reset(); nav2.End();
+        Frame(nav2, ids);
+        nav2.SetFocus(3);
+        Frame(nav2, ids);
+        EqI(nav2.focus, 3, "workaround: delayed SetFocus still works");
+        // SetFocusKey 在 Reset 后同样生效
+        Pads.Update(Dt); nav2.Begin(); Layout6(nav2, ids);
+        nav2.Reset(); nav2.SetFocusKey("b5"); nav2.End();
+        Frame(nav2, ids); Frame(nav2, ids);
+        EqI(nav2.focus, 5, "pending: SetFocusKey after reset");
+        // 正常帧中 SetFocus 不受影响
+        nav2.SetFocus(1);
+        Frame(nav2, ids);
+        EqI(nav2.focus, 1, "SetFocus mid-session");
+    }
+
     public static void Main() {
         TestBackendPure();
         TestEdges();
@@ -530,6 +602,7 @@ public class PadTest {
         TestInputMap();
         TestKeyBridge();
         TestFocusNav();
+        TestFocusScreenSwitch();
         Pads.Shutdown();
         if (failures == 0) {
             Console.WriteLine("pad_test OK (" + Convert.ToString(checks) + " checks)");

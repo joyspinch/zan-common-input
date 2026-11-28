@@ -140,7 +140,10 @@ public class FocusNav {
     public void SetFocus(int id) { this.focus = id; this.focusKey = null; }
     public void SetFocusKey(string key) { this.focusKey = key; }
     // 换界面时调用：清空焦点，不保留上一屏的布局。
+    // 同时作废本帧已读到的确认 / 返回 / 移动：同一帧里换屏后，新屏控件不会被这次按键连锁激活。
     public void Reset() {
+        this.confirm = false; this.back = false; this.moveDir = -1;
+        this.kUp = false; this.kDown = false; this.kLeft = false; this.kRight = false; this.kConfirm = false; this.kBack = false;
         this.focus = -1; this.focusKey = null; this.px.Clear(); this.py.Clear(); this.pw.Clear(); this.ph.Clear(); this.pkeys.Clear();
         this.rx.Clear(); this.ry.Clear(); this.rw.Clear(); this.rh.Clear(); this.keys.Clear();
     }
