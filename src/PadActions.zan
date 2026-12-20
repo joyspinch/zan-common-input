@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
-using Game.Foundation;
-
+using Zan.Game.Foundation;
 namespace Pad;
 
 // 把手柄按钮 / 摇杆方向接到 Game.Foundation.InputMap 的语义动作上。
